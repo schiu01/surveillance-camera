@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart Watchtower camera surveillance
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 1
+ExecStart=/usr/bin/systemctl restart --no-block surveillance-camera.service

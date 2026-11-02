@@ -1,0 +1,22 @@
+[Unit]
+Description=Watchtower IP camera surveillance
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=chius
+Group=chius
+WorkingDirectory=/opt/surveillance_camera
+ExecStart=/opt/surveillance_camera/scripts/start-surveillance.sh
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+TimeoutStopSec=5
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

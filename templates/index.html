@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Watchtower · Camera surveillance</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='camera-hot-zone-preview-v3') }}">
+</head>
+<body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
+  <aside class="sidebar">
+    <a class="brand" href="{{ url_for('web.index') }}">
+      <span class="brand-mark">W</span>
+      <span><strong>Watchtower</strong><small>CAMERA SECURITY</small></span>
+    </a>
+    <div class="sidebar-section">
+      <p class="section-label">MONITORING</p>
+      <a class="nav-link active" id="nav-overview" href="{{ url_for('web.index') }}"><span class="nav-icon">◫</span> Overview</a>
+      <a class="nav-link" href="{{ url_for('web.analytics') }}"><span class="nav-icon">▥</span> Analytics</a>
+      <a class="nav-link" href="{{ url_for('web.configuration') }}"><span class="nav-icon">⚙</span> Configuration</a>
+      <div class="camera-heading"><p class="section-label">CAMERAS</p><span id="camera-count" class="count-pill">0</span></div>
+      <div id="camera-list" class="camera-list"></div>
+    </div>
+    <div class="sidebar-bottom">
+      <div class="retention-note"><span class="status-dot"></span><span>Storage-aware recording cleanup</span></div>
+      <form method="post" action="{{ url_for('web.logout') }}"><button class="nav-link logout-button" type="submit"><span class="nav-icon">↪</span> Sign out</button></form>
+    </div>
+  </aside>
+
+  <main class="main-content">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">SECURITY CENTER</p>
+        <h1>Overview</h1>
+      </div>
+      <div class="topbar-right"><span id="memory-usage" class="memory-usage">App memory: loading…</span><span class="live-indicator"><i></i> SYSTEM STATUS</span><span id="system-status">Connecting…</span></div>
+    </header>
+
+    <section class="live-panel panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">LIVE MONITOR</p><h2 id="live-title">Choose a camera</h2></div>
+        <div class="live-controls">
+          <button type="button" id="live-toggle" class="stream-control" aria-pressed="true" disabled>Stop stream</button>
+          <label class="camera-select-label" for="live-camera">Camera
+            <select id="live-camera"><option value="">Loading…</option></select>
+          </label>
+        </div>
+      </div>
+      <div id="live-placeholder" class="live-placeholder">
+        <div class="placeholder-icon">◉</div><strong id="placeholder-title">Live camera feed</strong>
+        <span id="placeholder-description">Select a camera to view its live stream.</span>
+      </div>
+      <img id="live-image" class="live-image hidden" alt="Selected camera live stream">
+      <div id="live-caption" class="live-caption hidden"><span class="live-dot"></span> LIVE <span id="live-camera-name"></span><span class="caption-spacer"></span><span id="camera-connection">Connecting</span></div>
+    </section>
+
+    <section class="recordings-section">
+      <div class="section-title-row">
+        <div><p class="eyebrow">EVENT ARCHIVE</p><h2>Recordings</h2><p class="muted">Motion events with detected people, vehicles, and animals.</p></div>
+        <span class="retention-tag">RECENT EVENTS</span>
+      </div>
+      <div id="date-list" class="date-list"></div>
+      <div id="empty-state" class="empty-state hidden"><span>◷</span><h3>No recordings yet</h3><p>Detected events will appear here as your cameras come online.</p></div>
+      <section id="event-section" class="event-section hidden">
+        <div class="event-header"><div><p id="selected-period" class="eyebrow">SELECTED DAY</p><h3 id="selected-date"></h3></div><span id="event-count" class="event-count"></span></div>
+        <section class="recording-timeline" aria-label="Filter recordings by time">
+          <div class="timeline-heading">
+            <div><p class="eyebrow">ROLLING TIME WINDOW · SERVER LOCAL TIME</p><p class="muted">Bars show video counts per 30 minutes across a 48-hour window ending one hour after the next top of the hour.</p></div>
+            <div class="timeline-actions">
+              <button type="button" id="timeline-refresh" class="timeline-refresh">Refresh histogram</button>
+              <button type="button" id="timeline-reset" class="timeline-reset">Reset to latest</button>
+            </div>
+          </div>
+          <div id="timeline-histogram" class="timeline-histogram" role="group" aria-label="Recording counts by time of day"></div>
+          <p class="timeline-legend"><span class="timeline-person-key"></span> Clips with people detected</p>
+          <div class="timeline-track">
+            <input id="timeline-from" class="timeline-slider" type="range" min="0" max="3000" step="1" value="0" aria-label="Start time in server local time">
+            <input id="timeline-to" class="timeline-slider" type="range" min="0" max="3000" step="1" value="3000" aria-label="End time in server local time">
+          </div>
+          <div id="timeline-labels" class="timeline-labels"></div>
+          <div class="timeline-range-row">
+            <span>From <strong id="timeline-from-label">00:00</strong></span>
+            <span>To <strong id="timeline-to-label">24:00</strong></span>
+            <button type="button" id="timeline-apply" class="timeline-apply">Apply time range</button>
+          </div>
+        </section>
+        <div class="recording-filters" role="group" aria-label="Filter recordings by detected objects">
+          <span class="filter-label">Show clips with</span>
+          <button type="button" class="filter-button" data-filter="persons" aria-pressed="false">People</button>
+          <button type="button" class="filter-button" data-filter="vehicles" aria-pressed="false">Vehicles</button>
+          <button type="button" class="filter-button" data-filter="animals" aria-pressed="false" title="Animals and other objects">Other (animals)</button>
+          <button type="button" id="clear-filters" class="clear-filters" aria-pressed="true">All videos</button>
+        </div>
+        <p id="filter-empty-state" class="filter-empty-state hidden">No videos match the selected filters.</p>
+        <div id="event-grid" class="event-grid"></div>
+        <div class="load-more-row"><button type="button" id="load-more" class="load-more-button hidden">Load more recordings</button></div>
+        <section id="timeline-recording-drilldown" class="recording-drilldown panel hidden" aria-live="polite">
+          <div class="drilldown-heading">
+            <div><p class="eyebrow">HISTOGRAM DRILLTHROUGH</p><h3 id="timeline-recording-title">Recordings</h3></div>
+            <button type="button" class="timeline-reset" data-close-drilldown>Close</button>
+          </div>
+          <p id="timeline-recording-status" class="muted"></p>
+          <div id="timeline-recording-list" class="drilldown-list"></div>
+        </section>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="video-dialog" class="video-dialog">
+    <div class="dialog-heading"><div><p class="eyebrow">EVENT PLAYBACK</p><h2 id="dialog-title">Recording</h2></div><button id="dialog-close" class="icon-button" aria-label="Close">×</button></div>
+    <video id="event-video" controls playsinline></video>
+    <div id="event-tags" class="event-tags"></div>
+  </dialog>
+  <script src="{{ url_for('static', filename='app.js', v='camera-hot-zone-preview-v3') }}" defer></script>
+</body>
+</html>

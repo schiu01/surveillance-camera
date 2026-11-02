@@ -1,0 +1,27 @@
+[Unit]
+Description=Watchtower WhatsApp Web notification bridge
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=chius
+Group=chius
+WorkingDirectory=/opt/surveillance_camera/whatsapp-bridge
+Environment=NODE_ENV=production
+Environment=WHATSAPP_SESSION_DIR=/var/lib/surveillance-camera-whatsapp
+StateDirectory=surveillance-camera-whatsapp
+StateDirectoryMode=0700
+ExecStart=/usr/bin/env node /opt/surveillance_camera/whatsapp-bridge/server.js
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

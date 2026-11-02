@@ -1,0 +1,3 @@
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+10 0 * * * chius cd /opt/surveillance_camera && /opt/surveillance_camera/venv/bin/python -m surveillance.report

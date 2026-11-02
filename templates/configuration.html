@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>Watchtower · Configuration</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='camera-hot-zone-preview-v3') }}">
+</head>
+<body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
+  <aside class="sidebar">
+    <a class="brand" href="{{ url_for('web.index') }}">
+      <span class="brand-mark">W</span>
+      <span><strong>Watchtower</strong><small>CAMERA SECURITY</small></span>
+    </a>
+    <div class="sidebar-section">
+      <p class="section-label">MONITORING</p>
+      <a class="nav-link" href="{{ url_for('web.index') }}"><span class="nav-icon">◫</span> Overview</a>
+      <a class="nav-link" href="{{ url_for('web.analytics') }}"><span class="nav-icon">▥</span> Analytics</a>
+      <a class="nav-link active" href="{{ url_for('web.configuration') }}"><span class="nav-icon">⚙</span> Configuration</a>
+    </div>
+    <div class="sidebar-bottom">
+      <div class="retention-note"><span class="status-dot"></span><span>Changes are stored in SQLite</span></div>
+      <form method="post" action="{{ url_for('web.logout') }}"><button class="nav-link logout-button" type="submit"><span class="nav-icon">↪</span> Sign out</button></form>
+    </div>
+  </aside>
+
+  <main class="main-content configuration-page">
+    <header class="topbar">
+      <div><p class="eyebrow">APPLICATION SETTINGS</p><h1>Configuration</h1></div>
+      <a class="back-overview" href="{{ url_for('web.index') }}">← Overview</a>
+    </header>
+    <p id="configuration-message" class="configuration-message hidden" role="status"></p>
+    <form id="configuration-form">
+      <section class="panel configuration-panel">
+        <div class="chart-heading">
+          <div><p class="eyebrow">DETECTION AND RECORDING</p><h2>Application parameters</h2></div>
+          <span class="chart-caption">Saved in the application database</span>
+        </div>
+        <div class="configuration-fields">
+          <label>YOLO model path<input name="model_path" type="text" required></label>
+          <label>YOLO confidence<input name="yolo_confidence" type="number" min="0" max="1" step="0.01" required></label>
+          <label>Capture frames per second<input name="capture_fps" type="number" min="1" step="0.5" required></label>
+          <label>Inference interval (seconds)<input name="inference_interval" type="number" min="0.1" step="0.1" required></label>
+          <label>Motion threshold<input name="motion_threshold" type="number" min="0.001" max="1" step="0.001" required></label>
+          <label>Maximum clip length, including pre-roll (seconds)<input name="event_max_seconds" type="number" min="1" max="25" step="1" required></label>
+          <label>Wait after object disappears (seconds)<input name="event_absence_seconds" type="number" min="3" step="1" required></label>
+          <label>FFmpeg executable<input name="ffmpeg_path" type="text" required></label>
+          <label class="configuration-checkbox"><input name="audio_enabled" type="checkbox"> Include camera audio in recordings when available</label>
+        </div>
+      </section>
+
+      <section class="panel configuration-panel email-configuration">
+        <div class="chart-heading">
+          <div><p class="eyebrow">EMAIL NOTIFICATIONS</p><h2>SMTP delivery</h2></div>
+          <label class="configuration-checkbox email-enabled">
+            <input id="email-enabled" name="email_enabled" type="checkbox">
+            Enable alerts
+          </label>
+        </div>
+        <p class="muted configuration-help">Email is sent only when an enabled camera detects a selected category moving in a selected direction.</p>
+        <div class="configuration-fields">
+          <label>SMTP server<input name="smtp_host" type="text" autocomplete="off"></label>
+          <label>SMTP port<input name="smtp_port" type="number" min="1" max="65535" step="1"></label>
+          <label>Transport security
+            <select name="smtp_security">
+              <option value="starttls">STARTTLS (recommended)</option>
+              <option value="ssl">Implicit TLS / SSL</option>
+              <option value="none">None</option>
+            </select>
+          </label>
+          <label>SMTP username (optional)<input name="smtp_username" type="text" autocomplete="off"></label>
+          <label>SMTP password<input name="smtp_password" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved password"></label>
+          <label>From email address<input name="smtp_from" type="email" autocomplete="off"></label>
+          <label>Send alerts to<input name="smtp_to" type="email" autocomplete="off"></label>
+          <label>Cooldown per camera and category (minutes)<input name="notification_cooldown" type="number" min="0" max="10080" step="1"></label>
+        </div>
+      </section>
+
+      <section class="panel configuration-panel whatsapp-configuration">
+        <div class="chart-heading">
+          <div><p class="eyebrow">ALTERNATIVE ALERT CHANNEL</p><h2>WhatsApp Web</h2></div>
+          <label class="configuration-checkbox email-enabled">
+            <input id="whatsapp-enabled" name="whatsapp_enabled" type="checkbox">
+            Enable WhatsApp alerts
+          </label>
+        </div>
+        <p class="muted configuration-help">This optional, unofficial WhatsApp Web integration sends alerts only while enabled. It requires a linked WhatsApp account and QR pairing. WhatsApp may change or restrict unofficial automation; this integration is not affiliated with Meta.</p>
+        <div class="configuration-fields">
+          <label>Recipient phone number (international format, e.g. +14155552671)
+            <input id="whatsapp-phone-number" name="whatsapp_phone_number" type="tel" inputmode="tel" pattern="\+[1-9][0-9]{7,14}" autocomplete="tel" placeholder="+14155552671">
+          </label>
+          <label>WhatsApp cooldown per camera and category (minutes)
+            <input id="whatsapp-cooldown" name="whatsapp_cooldown" type="number" min="0" max="10080" step="1">
+          </label>
+        </div>
+        <div class="whatsapp-test-actions">
+          <button type="button" id="whatsapp-test-button" class="timeline-refresh">Send test message</button>
+          <span id="whatsapp-test-status" class="whatsapp-bridge-status" role="status"></span>
+        </div>
+        <div id="whatsapp-bridge-status" class="whatsapp-bridge-status" role="status">Checking WhatsApp bridge…</div>
+        <img id="whatsapp-pairing-qr" class="whatsapp-pairing-qr hidden" alt="WhatsApp linked-device pairing QR code">
+      </section>
+
+      <section class="panel configuration-panel notification-schedule-configuration">
+        <div class="chart-heading">
+          <div><p class="eyebrow">ALERT DELIVERY HOURS</p><h2>Notification schedule</h2></div>
+          <span class="chart-caption">Server local time</span>
+        </div>
+        <p class="muted configuration-help">Select the hours when enabled alert channels may send notifications. Each selected hour covers the full hour, from :00 through :59. This schedule applies to email and WhatsApp.</p>
+        <div class="notification-schedule-toolbar">
+          <button type="button" id="notification-schedule-all" class="timeline-refresh">Allow all hours</button>
+          <button type="button" id="notification-schedule-night" class="timeline-refresh">Allow night hours (9 PM–6 AM)</button>
+          <button type="button" id="notification-schedule-morning" class="timeline-refresh">Allow morning hours (7–11 AM)</button>
+          <button type="button" id="notification-schedule-none" class="timeline-refresh">Block all hours</button>
+        </div>
+        <div class="notification-schedule-scroll">
+          <table id="notification-schedule" class="notification-schedule" aria-label="Weekly notification schedule"></table>
+        </div>
+      </section>
+
+      <section class="panel configuration-panel camera-configuration">
+        <div class="chart-heading">
+          <div><p class="eyebrow">CAMERA SOURCES</p><h2>Manage cameras</h2></div>
+          <button type="button" id="add-camera" class="timeline-refresh">Add camera</button>
+        </div>
+        <p class="muted configuration-help">Camera passwords are never shown after saving. Leave a saved password field blank to keep it unchanged. Set each camera's rectangular hot zone with the X1/Y1 and X2/Y2 sliders; the sample SVG and captured camera image both show the selected area. Select Take snapshot to capture a still image from a saved, connected camera. Alerts require actual centroid movement and a selected person or vehicle bounding box overlapping the zone. Box resizing alone does not count as movement.</p>
+        <div id="camera-config-list" class="camera-config-list"></div>
+      </section>
+
+      <section class="panel configuration-panel startup-note">
+        <p class="eyebrow">STARTUP-ONLY SECRETS AND PATHS</p>
+        <p class="muted">The Flask secret key, web login credentials, storage directory, and SQLite database path remain in the protected .env file. SMTP passwords are stored in the owner-only SQLite database and are never returned to the browser. WhatsApp linked-device credentials stay in the bridge service's private state directory.</p>
+      </section>
+
+      <div class="configuration-actions">
+        <button type="submit" class="button button-primary">Save configuration</button>
+        <button type="button" id="save-restart" class="button button-primary">Save &amp; restart application</button>
+      </div>
+    </form>
+  </main>
+  <script src="{{ url_for('static', filename='configuration.js', v='camera-hot-zone-preview-v3') }}" defer></script>
+</body>
+</html>

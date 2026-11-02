@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Watchtower</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='mobile-20261031') }}">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="brand-mark">W</div>
+    <p class="eyebrow">CAMERA SECURITY</p>
+    <h1>Welcome back</h1>
+    <p class="muted">Sign in to view your surveillance dashboard.</p>
+    {% if error %}<p class="form-error" role="alert">{{ error }}</p>{% endif %}
+    <form method="post">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" required autofocus>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <button class="button button-primary full-width" type="submit">Sign in</button>
+    </form>
+  </main>
+</body>
+</html>

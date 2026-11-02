@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Watchtower · Analytics</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='alert-thumbnail-v1') }}">
+</head>
+<body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
+  <aside class="sidebar">
+    <a class="brand" href="{{ url_for('web.index') }}">
+      <span class="brand-mark">W</span>
+      <span><strong>Watchtower</strong><small>CAMERA SECURITY</small></span>
+    </a>
+    <div class="sidebar-section">
+      <p class="section-label">MONITORING</p>
+      <a class="nav-link" href="{{ url_for('web.index') }}"><span class="nav-icon">◫</span> Overview</a>
+      <a class="nav-link active" href="{{ url_for('web.analytics') }}"><span class="nav-icon">▥</span> Analytics</a>
+      <a class="nav-link" href="{{ url_for('web.configuration') }}"><span class="nav-icon">⚙</span> Configuration</a>
+    </div>
+    <div class="sidebar-bottom">
+      <div class="retention-note"><span class="status-dot"></span><span>Storage-aware recording cleanup</span></div>
+      <form method="post" action="{{ url_for('web.logout') }}"><button class="nav-link logout-button" type="submit"><span class="nav-icon">↪</span> Sign out</button></form>
+    </div>
+  </aside>
+
+  <main class="main-content analytics-page">
+    <header class="topbar">
+      <div><p class="eyebrow">SURVEILLANCE REPORT</p><h1>Street activity analytics</h1></div>
+      <a class="back-overview" href="{{ url_for('web.index') }}">← Overview</a>
+    </header>
+
+    <section class="analytics-intro panel">
+      <div>
+        <p class="eyebrow">ACTIVITY OVER TIME</p>
+        <h2>Understand when the street is busiest</h2>
+        <p class="muted">Explore recorded vehicle and person activity by day and time. Recording counts are activity indicators, not a complete count of everyone or every vehicle passing the camera.</p>
+      </div>
+      <div class="analytics-controls">
+        <label>Period
+          <select id="analytics-period">
+            <option value="7">Last 7 days</option>
+            <option value="30" selected>Last 30 days</option>
+            <option value="90">Last 90 days</option>
+            <option value="365">Last year</option>
+          </select>
+        </label>
+        <label>Camera
+          <select id="analytics-camera"><option value="">All cameras</option></select>
+        </label>
+        <button type="button" id="analytics-refresh" class="timeline-refresh">Refresh report</button>
+      </div>
+    </section>
+
+    <p id="analytics-error" class="analytics-error hidden" role="alert"></p>
+    <section id="analytics-content" class="analytics-content" aria-live="polite">
+      <div id="analytics-kpis" class="analytics-kpis"></div>
+      <section id="trend-card" class="trend-card panel">
+        <div class="trend-icon" aria-hidden="true">↗</div>
+        <div><p class="eyebrow">TREND COMMENTARY</p><p id="trend-commentary">Loading report…</p></div>
+        <span id="trend-badge" class="trend-badge">—</span>
+      </section>
+      <section class="chart-panel panel day-activity-panel">
+        <div class="chart-heading">
+          <div><p class="eyebrow">SELECTED DAY · SERVER LOCAL TIME</p><h2 id="analytics-day-title">Daily activity</h2></div>
+          <span class="chart-caption">Select a date in the daily chart below to change this view.</span>
+        </div>
+        <div id="day-timeline" class="bar-chart day-timeline" role="group" aria-label="Selected day activity by half hour"></div>
+        <div id="day-timeline-labels" class="day-timeline-labels" aria-hidden="true"></div>
+        <p id="day-timeline-caption" class="chart-caption">Bars show clips per 30 minutes. Select a bar to list the recordings behind it.</p>
+        <p class="day-timeline-legend"><span class="day-marker-key"></span><span id="day-marker-legend">Selected detection category</span></p>
+      </section>
+      <div class="analytics-charts">
+        <section class="chart-panel panel chart-wide">
+          <div class="chart-heading">
+            <div><p class="eyebrow">DAILY ACTIVITY</p><h2>Recorded clips by day</h2></div>
+            <label>Show
+              <select id="analytics-metric">
+                <option value="videos">All recordings</option>
+                <option value="person_detections">People detected</option>
+                <option value="vehicle_detections">Vehicles detected</option>
+                <option value="other_detections">Other objects detected</option>
+              </select>
+            </label>
+          </div>
+          <div class="chart-scroll"><div id="daily-chart" class="bar-chart daily-chart" role="img" aria-label="Daily activity bar chart"></div></div>
+          <p id="daily-chart-caption" class="chart-caption">Select a date to view its 30-minute timeline.</p>
+        </section>
+        <section class="chart-panel panel">
+          <div class="chart-heading"><div><p class="eyebrow">TIME OF DAY · SERVER LOCAL TIME</p><h2>Busiest hours</h2></div></div>
+          <div id="hourly-chart" class="bar-chart hourly-chart" role="group" aria-label="Activity by hour of day"></div>
+          <p class="chart-caption">Select a bar to list its recordings across the selected period in server local time.</p>
+        </section>
+        <section class="chart-panel panel">
+          <div class="chart-heading"><div><p class="eyebrow">WEEKDAY PATTERN</p><h2>Activity by weekday</h2></div></div>
+          <div id="weekday-chart" class="bar-chart weekday-chart" role="img" aria-label="Activity by weekday"></div>
+          <p class="chart-caption">Bars show average clips per observed weekday.</p>
+        </section>
+      </div>
+      <section class="detection-summary panel">
+        <div class="chart-heading">
+          <div><p class="eyebrow">DETECTION BREAKDOWN</p><h2>Objects detected in recorded clips</h2></div>
+          <span class="chart-caption">Category chart filters apply to this period.</span>
+        </div>
+        <div id="detection-summary" class="detection-summary-grid"></div>
+      </section>
+      <section id="analytics-recording-drilldown" class="recording-drilldown panel hidden" aria-live="polite">
+        <div class="drilldown-heading">
+          <div><p class="eyebrow">HISTOGRAM DRILLTHROUGH</p><h2 id="analytics-recording-title">Recordings</h2></div>
+          <button type="button" class="timeline-reset" data-close-drilldown>Close</button>
+        </div>
+        <p id="analytics-recording-status" class="muted"></p>
+        <div id="analytics-recording-list" class="drilldown-list"></div>
+      </section>
+      <p id="analytics-footnote" class="analytics-footnote"></p>
+      <p id="analytics-updated" class="analytics-updated"></p>
+    </section>
+  </main>
+  <script src="{{ url_for('static', filename='analytics.js', v='analytics-drillthrough-v1') }}" defer></script>
+</body>
+</html>
