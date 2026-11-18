@@ -32,7 +32,7 @@ async function connectWhatsApp() {
     const baileys = await import("@whiskeysockets/baileys");
     const { state, saveCreds } = await baileys.useMultiFileAuthState(SESSION_DIR);
     const { version } = await baileys.fetchLatestBaileysVersion();
-    socket = baileys.default({
+    const thisSocket = baileys.default({
       version,
       auth: state,
       logger,
@@ -40,8 +40,11 @@ async function connectWhatsApp() {
       markOnlineOnConnect: false,
       syncFullHistory: false,
     });
-    socket.ev.on("creds.update", saveCreds);
-    socket.ev.on("connection.update", update => {
+    socket = thisSocket;
+    thisSocket.ev.on("creds.update", saveCreds);
+    thisSocket.ev.on("connection.update", update => {
+      // Ignore late events from a socket that has been replaced.
+      if (socket !== thisSocket) return;
       if (update.qr) {
         QRCode.toDataURL(update.qr, { width: 240, margin: 1 })
           .then(qr => {
@@ -67,7 +70,10 @@ async function connectWhatsApp() {
         const statusCode = update.lastDisconnect?.error?.output?.statusCode;
         if (statusCode === baileys.DisconnectReason.loggedOut) {
           status.state = "logged_out";
-          console.error("WhatsApp linked device logged out; pair it again.");
+          console.error(
+            "WhatsApp linked device logged out; clearing session and requesting a new pairing QR."
+          );
+          clearSessionAndReconnect();
         } else {
           status.state = "disconnected";
           scheduleReconnect();
@@ -82,6 +88,22 @@ async function connectWhatsApp() {
   } finally {
     connecting = false;
   }
+}
+
+async function clearSessionAndReconnect() {
+  try {
+    // Remove the revoked credentials but keep the directory itself, which
+    // systemd owns via StateDirectory.
+    const entries = await fs.promises.readdir(SESSION_DIR);
+    await Promise.all(entries.map(entry =>
+      fs.promises.rm(path.join(SESSION_DIR, entry), { recursive: true, force: true })
+    ));
+  } catch (error) {
+    status.state = "error";
+    console.error("Unable to clear the logged-out WhatsApp session:", error.message);
+    return;
+  }
+  scheduleReconnect();
 }
 
 function scheduleReconnect() {
