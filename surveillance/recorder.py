@@ -21,6 +21,9 @@ from surveillance.time_utils import server_local_date
 LOGGER = logging.getLogger(__name__)
 MAX_CLIP_SECONDS = 25.0
 MAX_POST_DETECTION_SECONDS = 10.0
+# NVIDIA's H.264 encoder rejects frames wider or taller than this, so larger clips are
+# scaled down to fit (aspect ratio kept). Detection still runs at full resolution.
+NVENC_H264_MAX_DIMENSION = 4096
 
 
 def utc_iso(timestamp: float) -> str:
@@ -243,6 +246,13 @@ class EventRecorder:
         ]
         if audio_path is not None:
             command.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
+        if self.video_encoder == "h264_nvenc":
+            limit = NVENC_H264_MAX_DIMENSION
+            command.extend([
+                "-vf",
+                f"scale='min({limit},iw)':'min({limit},ih)'"
+                ":force_original_aspect_ratio=decrease:force_divisible_by=2",
+            ])
         command.extend([
             "-c:v", self.video_encoder,
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
@@ -254,9 +264,14 @@ class EventRecorder:
         if audio_path is not None:
             command.extend(["-c:a", "aac"])
         command.append(str(destination))
-        subprocess.run(
-            command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-        )
+        try:
+            subprocess.run(
+                command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+            )
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or b"").decode("utf-8", "replace").strip()[-800:]
+            LOGGER.error("FFmpeg encode failed for %s: %s", destination.name, detail or "no error output")
+            raise
 
 
 def resolve_h264_encoder(ffmpeg_path: str) -> str:

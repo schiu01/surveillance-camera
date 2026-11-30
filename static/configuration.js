@@ -35,19 +35,308 @@ function checkbox(labelText, name, checked) {
   return { label, input };
 }
 
-function addCamera(camera = {}, preferences = {}) {
+const SCHEDULE_MODES = [
+  ["always", "Always on"],
+  ["off", "Always off"],
+  ["active_during", "On only during these times"],
+  ["inactive_during", "Off during these times"],
+];
+const WEEKDAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function timeToMinutes(value) {
+  const [hours, minutes] = value.split(":").map(Number);
+  return hours * 60 + minutes;
+}
+
+function describeWindow(start, end) {
+  if (start === end) return "All day";
+  return timeToMinutes(end) < timeToMinutes(start) ? "Overnight, ends next day" : "";
+}
+
+// Editor for one activity schedule (recording or motion detection) on a camera card.
+function scheduleEditor(title, help, schedule = {}) {
+  const container = document.createElement("div");
+  container.className = "capture-schedule";
+  const heading = document.createElement("strong");
+  heading.textContent = title;
+  const helpText = document.createElement("p");
+  helpText.className = "muted capture-schedule-help";
+  helpText.textContent = help;
+  const modeLabel = document.createElement("label");
+  modeLabel.className = "capture-schedule-mode";
+  modeLabel.textContent = "Mode";
+  const mode = document.createElement("select");
+  SCHEDULE_MODES.forEach(([value, text]) => mode.add(new Option(text, value)));
+  mode.value = schedule.mode ?? "always";
+  modeLabel.append(mode);
+  const windowList = document.createElement("div");
+  windowList.className = "capture-window-list";
+  const addButton = document.createElement("button");
+  addButton.type = "button";
+  addButton.className = "timeline-refresh";
+  addButton.textContent = "Add time window";
+
+  const addWindow = (entry = { start: "22:00", end: "06:00", days: [0, 1, 2, 3, 4, 5, 6] }) => {
+    const row = document.createElement("div");
+    row.className = "capture-window";
+    const times = document.createElement("div");
+    times.className = "capture-window-times";
+    const start = document.createElement("input");
+    start.type = "time";
+    start.required = true;
+    start.value = entry.start;
+    start.setAttribute("aria-label", `${title} window start`);
+    const end = document.createElement("input");
+    end.type = "time";
+    end.required = true;
+    end.value = entry.end;
+    end.setAttribute("aria-label", `${title} window end`);
+    const note = document.createElement("span");
+    note.className = "capture-window-note";
+    const updateNote = () => { note.textContent = start.value && end.value ? describeWindow(start.value, end.value) : ""; };
+    start.addEventListener("input", updateNote);
+    end.addEventListener("input", updateNote);
+    times.append(start, document.createTextNode("to"), end, note);
+    const days = document.createElement("div");
+    days.className = "capture-window-days";
+    WEEKDAY_SHORT.forEach((label, day) => {
+      const dayButton = document.createElement("button");
+      dayButton.type = "button";
+      dayButton.className = "capture-day";
+      dayButton.textContent = label;
+      dayButton.dataset.day = String(day);
+      dayButton.setAttribute("aria-pressed", String(entry.days.includes(day)));
+      dayButton.addEventListener("click", () => {
+        dayButton.setAttribute("aria-pressed", String(dayButton.getAttribute("aria-pressed") !== "true"));
+      });
+      days.append(dayButton);
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "camera-remove-button";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => row.remove());
+    row.append(times, days, remove);
+    row.read = () => ({
+      start: start.value,
+      end: end.value,
+      days: [...days.querySelectorAll('[aria-pressed="true"]')].map(button => Number(button.dataset.day)),
+    });
+    updateNote();
+    windowList.append(row);
+  };
+  (schedule.windows ?? []).forEach(addWindow);
+  addButton.addEventListener("click", () => addWindow());
+  const syncVisibility = () => {
+    const scheduled = mode.value === "active_during" || mode.value === "inactive_during";
+    windowList.classList.toggle("hidden", !scheduled);
+    addButton.classList.toggle("hidden", !scheduled);
+    if (scheduled && !windowList.children.length) addWindow();
+  };
+  mode.addEventListener("change", syncVisibility);
+  syncVisibility();
+  container.append(heading, helpText, modeLabel, windowList, addButton);
+  return {
+    element: container,
+    read: () => ({
+      mode: mode.value,
+      windows: mode.value === "always" || mode.value === "off"
+        ? []
+        : [...windowList.children].map(row => row.read()),
+    }),
+  };
+}
+
+function captureSettingsEditor(settings = {}, getCameraId = () => "") {
+  const container = document.createElement("div");
+  container.className = "camera-capture-settings";
+  const orientationHeading = document.createElement("strong");
+  orientationHeading.textContent = "Image orientation";
+  const orientationHelp = document.createElement("p");
+  orientationHelp.className = "muted capture-schedule-help";
+  orientationHelp.textContent = "Applied as soon as frames are captured, so detection, hot zones, recordings, live view, snapshots and stitched views all use the corrected image. Straighten fixes a slightly tilted camera by rotating the picture without zooming; the frame keeps its size and shape, and the small corner gaps show as black. Check the hot zone again after changing orientation.";
+  const orientation = document.createElement("div");
+  orientation.className = "capture-orientation";
+  const rotationLabel = document.createElement("label");
+  rotationLabel.textContent = "Rotate";
+  const rotation = document.createElement("select");
+  rotation.name = "rotation";
+  [[0, "None"], [90, "90° clockwise"], [180, "180° (upside down)"], [270, "90° counter-clockwise"]]
+    .forEach(([value, text]) => rotation.add(new Option(text, String(value))));
+  rotation.value = String(settings.rotation ?? 0);
+  rotationLabel.append(rotation);
+  const straightenLabel = document.createElement("label");
+  straightenLabel.textContent = "Straighten (degrees, + is counter-clockwise)";
+  const straightenRow = document.createElement("span");
+  straightenRow.className = "capture-straighten";
+  const straighten = document.createElement("input");
+  straighten.type = "range";
+  straighten.name = "straighten";
+  straighten.min = "-45";
+  straighten.max = "45";
+  straighten.step = "0.5";
+  straighten.value = String(settings.straighten ?? 0);
+  const straightenNumber = document.createElement("input");
+  straightenNumber.type = "number";
+  straightenNumber.min = "-45";
+  straightenNumber.max = "45";
+  straightenNumber.step = "0.1";
+  straightenNumber.value = straighten.value;
+  straightenNumber.setAttribute("aria-label", "Straighten angle in degrees");
+  straighten.addEventListener("input", () => { straightenNumber.value = straighten.value; });
+  straightenNumber.addEventListener("input", () => { straighten.value = straightenNumber.value; });
+  const resetStraighten = document.createElement("button");
+  resetStraighten.type = "button";
+  resetStraighten.className = "timeline-refresh";
+  resetStraighten.textContent = "Reset";
+  resetStraighten.addEventListener("click", () => { straighten.value = "0"; straightenNumber.value = "0"; });
+  straightenRow.append(straighten, straightenNumber, resetStraighten);
+  straightenLabel.append(straightenRow);
+  orientation.append(rotationLabel, straightenLabel);
+
+  // Live preview: the server applies the unsaved orientation to the camera's current raw frame.
+  const savedRotation = String(settings.rotation ?? 0);
+  const savedStraighten = Number(settings.straighten ?? 0);
+  const previewFigure = document.createElement("figure");
+  previewFigure.className = "orientation-preview";
+  previewFigure.innerHTML = `
+    <div class="orientation-preview-toolbar">
+      <button type="button" class="timeline-refresh orientation-preview-button">Preview orientation</button>
+      <span class="orientation-preview-state" role="status"></span>
+    </div>
+    <div class="orientation-preview-frame hidden"><img alt="Camera image with the selected orientation"></div>
+    <figcaption class="muted">Preview from the camera's current picture. Nothing changes until you save.</figcaption>
+  `;
+  const previewButton = previewFigure.querySelector(".orientation-preview-button");
+  const previewState = previewFigure.querySelector(".orientation-preview-state");
+  const previewFrame = previewFigure.querySelector(".orientation-preview-frame");
+  const previewImage = previewFigure.querySelector("img");
+  let previewUrl = "";
+  let previewTimer = 0;
+  let previewBusy = false;
+  let previewQueued = false;
+  const describeState = () => {
+    const unsaved = rotation.value !== savedRotation || Number(straightenNumber.value) !== savedStraighten;
+    previewState.textContent = unsaved ? "Preview of unsaved orientation" : "Matches the saved orientation";
+    previewState.classList.toggle("orientation-unsaved", unsaved);
+  };
+  const loadPreview = async () => {
+    window.clearTimeout(previewTimer);
+    if (previewBusy) { previewQueued = true; return; }
+    const cameraId = getCameraId();
+    if (!cameraId) {
+      previewState.textContent = "Enter and save a camera ID first.";
+      return;
+    }
+    previewBusy = true;
+    previewButton.disabled = true;
+    try {
+      const parameters = new URLSearchParams({
+        rotation: rotation.value,
+        straighten: String(Number(straightenNumber.value) || 0),
+        t: String(Date.now()),
+      });
+      const response = await fetch(
+        `${appBase}/api/cameras/${encodeURIComponent(cameraId)}/orientation-preview?${parameters}`,
+        { cache: "no-store" },
+      );
+      if (!response.ok) {
+        throw new Error(response.status === 404
+          ? "Save this camera and restart the application to preview it."
+          : response.status === 503
+            ? "The camera has no image yet."
+            : `Preview unavailable (HTTP ${response.status}).`);
+      }
+      const url = URL.createObjectURL(await response.blob());
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewUrl = url;
+      previewImage.src = url;
+      previewFrame.classList.remove("hidden");
+      describeState();
+    } catch (error) {
+      previewState.textContent = error.message;
+      previewState.classList.remove("orientation-unsaved");
+    } finally {
+      previewBusy = false;
+      previewButton.disabled = false;
+      if (previewQueued) {
+        previewQueued = false;
+        loadPreview();
+      }
+    }
+  };
+  const schedulePreview = () => {
+    describeState();
+    window.clearTimeout(previewTimer);
+    previewTimer = window.setTimeout(loadPreview, 200);
+  };
+  previewButton.addEventListener("click", loadPreview);
+  rotation.addEventListener("change", schedulePreview);
+  straighten.addEventListener("input", schedulePreview);
+  straightenNumber.addEventListener("input", schedulePreview);
+  resetStraighten.addEventListener("click", schedulePreview);
+
+  const recording = scheduleEditor(
+    "Recording schedule",
+    "When recording is off, motion detection and alerts still run but no clips are saved. A clip in progress is closed when recording turns off.",
+    settings.recording,
+  );
+  const motion = scheduleEditor(
+    "Motion detection schedule",
+    "When motion detection is off, this camera runs no motion or object detection, so it sends no alerts and records nothing. The live view keeps working.",
+    settings.motion,
+  );
+  const schedules = document.createElement("div");
+  schedules.className = "capture-schedules";
+  schedules.append(recording.element, motion.element);
+  container.append(orientationHeading, orientationHelp, orientation, previewFigure, schedules);
+  return {
+    element: container,
+    read: () => ({
+      rotation: Number(rotation.value),
+      straighten: Number(straightenNumber.value) || 0,
+      recording: recording.read(),
+      motion: motion.read(),
+    }),
+  };
+}
+
+let cameraCardCount = 0;
+const SCHEDULE_SUMMARY = { off: "off", active_during: "scheduled", inactive_during: "scheduled" };
+
+function setCameraCardExpanded(card, expanded) {
+  card.classList.toggle("collapsed", !expanded);
+  card.querySelector(".camera-config-toggle").setAttribute("aria-expanded", String(expanded));
+}
+
+function addCamera(camera = {}, preferences = {}, captureSettings = {}) {
   const card = document.createElement("fieldset");
   card.className = "camera-config-card";
   const heading = document.createElement("div");
   heading.className = "camera-config-heading";
+  const bodyId = `camera-config-body-${cameraCardCount += 1}`;
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "camera-config-toggle";
+  toggle.setAttribute("aria-controls", bodyId);
+  const chevron = document.createElement("span");
+  chevron.className = "camera-config-chevron";
+  chevron.setAttribute("aria-hidden", "true");
+  chevron.textContent = "▸";
   const title = document.createElement("strong");
   title.textContent = camera.id ? `Camera · ${camera.name || camera.id}` : "New camera";
+  const summary = document.createElement("span");
+  summary.className = "camera-config-summary";
+  toggle.append(chevron, title, summary);
+  toggle.addEventListener("click", () => {
+    setCameraCardExpanded(card, card.classList.contains("collapsed"));
+  });
   const remove = document.createElement("button");
   remove.type = "button";
   remove.className = "camera-remove-button";
   remove.textContent = "Remove";
   remove.addEventListener("click", () => card.remove());
-  heading.append(title, remove);
+  heading.append(toggle, remove);
 
   const fields = document.createElement("div");
   fields.className = "configuration-fields camera-fields";
@@ -280,9 +569,49 @@ function addCamera(camera = {}, preferences = {}) {
       return previews;
     })(),
   );
-  card.append(heading, fields, alerts);
+  const capture = captureSettingsEditor(captureSettings, () => cameraIdInput.value.trim());
+  card.readCaptureSettings = capture.read;
+  const body = document.createElement("div");
+  body.className = "camera-config-body";
+  body.id = bodyId;
+  body.append(fields, capture.element, alerts);
+  card.append(heading, body);
+
+  // Collapsed cards show the essentials: address, orientation and schedule state.
+  const nameInput = controls.find(({ input }) => input.name === "name").input;
+  const hostInput = controls.find(({ input }) => input.name === "host").input;
+  const updateSummary = () => {
+    const name = nameInput.value.trim() || cameraIdInput.value.trim();
+    title.textContent = name ? `Camera · ${name}` : "New camera";
+    const settings = capture.read();
+    const parts = [hostInput.value.trim()];
+    if (settings.rotation || settings.straighten) {
+      parts.push(`Rotated ${settings.rotation}°${settings.straighten ? ` ${settings.straighten > 0 ? "+" : ""}${settings.straighten}°` : ""}`);
+    }
+    if (SCHEDULE_SUMMARY[settings.recording.mode]) parts.push(`Recording ${SCHEDULE_SUMMARY[settings.recording.mode]}`);
+    if (SCHEDULE_SUMMARY[settings.motion.mode]) parts.push(`Motion ${SCHEDULE_SUMMARY[settings.motion.mode]}`);
+    summary.textContent = parts.filter(Boolean).join(" · ");
+  };
+  card.addEventListener("input", updateSummary);
+  card.addEventListener("change", updateSummary);
+  updateSummary();
+  // Saved cameras start collapsed; a newly added camera opens for editing.
+  setCameraCardExpanded(card, !camera.id);
   cameraList.append(card);
+  if (!camera.id) cameraIdInput.focus();
 }
+
+// Open a collapsed camera card when one of its fields fails validation on save.
+form.addEventListener("invalid", event => {
+  const card = event.target.closest?.(".camera-config-card.collapsed");
+  if (card) setCameraCardExpanded(card, true);
+}, true);
+document.querySelector("#expand-cameras").addEventListener("click", () => {
+  cameraList.querySelectorAll(".camera-config-card").forEach(card => setCameraCardExpanded(card, true));
+});
+document.querySelector("#collapse-cameras").addEventListener("click", () => {
+  cameraList.querySelectorAll(".camera-config-card").forEach(card => setCameraCardExpanded(card, false));
+});
 
 function setEmailConfiguration(configuration) {
   const elements = {
@@ -428,6 +757,14 @@ function readCameraNotificationPreferences() {
   });
 }
 
+function readCameraCaptureSettings() {
+  return Object.fromEntries(
+    [...cameraList.querySelectorAll(".camera-config-card")]
+      .map(card => [card.querySelector('[name="id"]').value.trim(), card.readCaptureSettings()])
+      .filter(([cameraId]) => cameraId),
+  );
+}
+
 function readEmailConfiguration() {
   const value = name => form.elements.namedItem(name);
   return {
@@ -536,6 +873,7 @@ async function saveConfiguration(restart) {
         whatsapp_notifications: readWhatsAppConfiguration(),
         notification_schedule: readNotificationSchedule(),
         camera_notification_preferences: readCameraNotificationPreferences(),
+        camera_capture_settings: readCameraCaptureSettings(),
       }),
     }));
     if (restart) {
@@ -547,7 +885,7 @@ async function saveConfiguration(restart) {
       }));
       message.textContent = "Restart requested. The application may be briefly unavailable while it starts with the new settings.";
     } else {
-      message.textContent = "Configuration saved. Restart the application to apply these changes.";
+      message.textContent = "Configuration saved. Orientation and recording/motion schedules apply immediately to running cameras; restart the application to apply other changes.";
     }
     message.classList.remove("hidden");
     message.classList.remove("configuration-error");
@@ -573,7 +911,10 @@ async function loadConfiguration() {
     const preferences = new Map(
       configuration.camera_notification_preferences.map(item => [item.camera_id, item]),
     );
-    configuration.cameras.forEach(camera => addCamera(camera, preferences.get(camera.id)));
+    const captureSettings = configuration.camera_capture_settings ?? {};
+    configuration.cameras.forEach(camera => addCamera(
+      camera, preferences.get(camera.id), captureSettings[camera.id],
+    ));
     refreshWhatsAppBridgeStatus();
   } catch (error) {
     message.textContent = error.message;

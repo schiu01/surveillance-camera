@@ -146,5 +146,43 @@ class EventRecorderTests(unittest.TestCase):
         self.assertEqual(executor.submissions[0][1].video_duration, 5)
 
 
+class EncodeCommandTests(unittest.TestCase):
+    def encode_command(self, encoder):
+        recorder = EventRecorder(
+            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
+            SimpleNamespace(capture_fps=8, event_absence_seconds=3, event_max_seconds=25, ffmpeg_path="ffmpeg"),
+            object(), FakeExecutor(), None, encoder,
+        )
+        with patch("surveillance.recorder.subprocess.run") as run:
+            recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
+        return run.call_args.args[0]
+
+    def test_nvenc_scales_oversized_clips_to_the_encoder_limit(self):
+        command = self.encode_command("h264_nvenc")
+        scale = command[command.index("-vf") + 1]
+        self.assertIn("min(4096,iw)", scale)
+        self.assertIn("min(4096,ih)", scale)
+        self.assertIn("force_original_aspect_ratio=decrease", scale)
+        self.assertLess(command.index("-vf"), command.index("-c:v"))
+
+    def test_libx264_keeps_full_resolution(self):
+        self.assertNotIn("-vf", self.encode_command("libx264"))
+
+    def test_logs_ffmpeg_error_output_when_encoding_fails(self):
+        import subprocess
+
+        recorder = EventRecorder(
+            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
+            SimpleNamespace(capture_fps=8, event_absence_seconds=3, event_max_seconds=25, ffmpeg_path="ffmpeg"),
+            object(), FakeExecutor(), None, "h264_nvenc",
+        )
+        failure = subprocess.CalledProcessError(1, ["ffmpeg"], stderr=b"No capable devices found")
+        with patch("surveillance.recorder.subprocess.run", side_effect=failure), \
+                self.assertLogs("surveillance.recorder", level="ERROR") as logs, \
+                self.assertRaises(subprocess.CalledProcessError):
+            recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
+        self.assertIn("No capable devices found", logs.output[0])
+
+
 if __name__ == "__main__":
     unittest.main()

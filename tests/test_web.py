@@ -23,7 +23,9 @@ class FakeService:
         def get_frame():
             return b"jpeg-frame"
 
-    workers = {"front": Worker()}
+    def __init__(self):
+        # Per-instance workers: tests replace get_frame, which must not leak into later tests.
+        self.workers = {"front": self.Worker()}
 
     @staticmethod
     def camera_list():
@@ -966,6 +968,389 @@ class WebRouteTests(unittest.TestCase):
         finally:
             response.close()
         self.assertIn(b"jpeg-frame", first_frame)
+
+    def _stitched_service(self):
+        import cv2
+        import numpy as np
+
+        frame = cv2.imencode(".jpg", np.zeros((90, 160, 3), dtype=np.uint8))[1].tobytes()
+
+        class Worker:
+            def __init__(self, jpeg):
+                self.jpeg = jpeg
+
+            def get_frame(self):
+                return self.jpeg
+
+        service = Mock()
+        service.workers = {"front": Worker(frame), "back": Worker(None)}
+        service.camera_list.return_value = [
+            {"id": "front", "name": "Front Door", "state": "connected"},
+            {"id": "back", "name": "Back Yard", "state": "disconnected"},
+        ]
+        self.app.extensions["surveillance_service"] = service
+        return service
+
+    def test_stitched_snapshot_combines_selected_cameras(self):
+        import cv2
+        import numpy as np
+
+        self.assertEqual(
+            self.client.get("/surveillance-camera/api/live-stitched/snapshot").status_code, 401
+        )
+        with self.client.session_transaction() as session:
+            session["authenticated"] = True
+        service = self._stitched_service()
+
+        response = self.client.get(
+            "/surveillance-camera/api/live-stitched/snapshot"
+            "?camera=front&camera=back&layout=horizontal&width=1280"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/jpeg")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        image = cv2.imdecode(np.frombuffer(response.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(image.shape, (360, 1280, 3))
+
+        everything = self.client.get("/surveillance-camera/api/live-stitched/snapshot?width=640")
+        self.assertEqual(everything.status_code, 200)
+
+        service.workers["front"].jpeg = None
+        self.assertEqual(
+            self.client.get("/surveillance-camera/api/live-stitched/snapshot").status_code, 503
+        )
+
+    def test_stitched_view_rejects_invalid_parameters(self):
+        with self.client.session_transaction() as session:
+            session["authenticated"] = True
+        self._stitched_service()
+        base = "/surveillance-camera/api/live-stitched/snapshot"
+        self.assertEqual(self.client.get(f"{base}?camera=missing").status_code, 404)
+        self.assertEqual(self.client.get(f"{base}?layout=diagonal").status_code, 400)
+        self.assertEqual(self.client.get(f"{base}?width=wide").status_code, 400)
+        self.assertEqual(self.client.get(f"{base}?width=10").status_code, 400)
+        too_many = "&".join(f"camera=c{index}" for index in range(17))
+        self.assertEqual(self.client.get(f"{base}?{too_many}").status_code, 400)
+
+    def test_stitched_live_stream_yields_mjpeg_frames(self):
+        with self.client.session_transaction() as session:
+            session["authenticated"] = True
+        self._stitched_service()
+        response = self.client.get(
+            "/surveillance-camera/live-stitched?camera=front,back", buffered=False
+        )
+        try:
+            self.assertEqual(response.mimetype, "multipart/x-mixed-replace")
+            first_frame = next(response.response)
+        finally:
+            response.close()
+        self.assertTrue(first_frame.startswith(b"--frame\r\nContent-Type: image/jpeg"))
+        self.assertIn(b"\xff\xd8", first_frame)
+        self.assertEqual(self.app.extensions["live_streams"], set())
+
+    def _configuration_payload(self, **extra):
+        return {
+            "settings": {
+                "model_path": "yolov8n.pt", "yolo_confidence": 0.75, "capture_fps": 8,
+                "inference_interval": 0.5, "motion_threshold": 0.015, "event_max_seconds": 25,
+                "event_absence_seconds": 3, "audio_enabled": True, "ffmpeg_path": "ffmpeg",
+            },
+            "cameras": [{
+                "id": "front", "name": "Front Door", "host": "192.0.2.10", "port": 554,
+                "username": "camera-user", "password": "", "path": "/stream",
+            }],
+            **extra,
+        }
+
+    def _login_with_csrf(self):
+        with self.client.session_transaction() as session:
+            session["authenticated"] = True
+            session["csrf_token"] = "test-csrf"
+
+    def test_configuration_api_saves_capture_settings_and_reloads_workers(self):
+        self._login_with_csrf()
+        service = self.app.extensions["surveillance_service"]
+        service.reload_capture_settings = Mock()
+        defaults = self.client.get("/surveillance-camera/api/configuration").json
+        self.assertEqual(defaults["camera_capture_settings"]["front"]["rotation"], 0)
+        self.assertEqual(defaults["camera_capture_settings"]["front"]["recording"]["mode"], "always")
+
+        capture = {
+            "rotation": 180,
+            "straighten": -3.25,
+            "recording": {"mode": "inactive_during", "windows": [
+                {"start": "09:00", "end": "17:00", "days": [4, 0, 1, 2, 3]},
+            ]},
+            "motion": {"mode": "active_during", "windows": [
+                {"start": "22:00", "end": "06:00", "days": [0, 1, 2, 3, 4, 5, 6]},
+            ]},
+        }
+        saved = self.client.put(
+            "/surveillance-camera/api/configuration",
+            json=self._configuration_payload(camera_capture_settings={"front": capture}),
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+        self.assertEqual(saved.status_code, 200, saved.json)
+        service.reload_capture_settings.assert_called_once()
+        stored = self.client.get("/surveillance-camera/api/configuration").json["camera_capture_settings"]["front"]
+        self.assertEqual(stored["rotation"], 180)
+        self.assertEqual(stored["straighten"], -3.2)
+        self.assertEqual(stored["recording"]["windows"][0]["days"], [0, 1, 2, 3, 4])
+        self.assertEqual(stored["motion"]["mode"], "active_during")
+
+        # Saving without capture settings keeps what is stored.
+        self.client.put(
+            "/surveillance-camera/api/configuration",
+            json=self._configuration_payload(),
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+        self.assertEqual(self.database.load_configuration()["camera_capture_settings"]["front"]["rotation"], 180)
+
+    def test_configuration_api_rejects_invalid_capture_settings(self):
+        self._login_with_csrf()
+        for capture in (
+            {"unknown": {}},
+            {"front": {"rotation": 45}},
+            {"front": {"recording": {"mode": "active_during", "windows": []}}},
+            {"front": {"motion": {"mode": "active_during", "windows": [{"start": "25:00", "end": "01:00", "days": [0]}]}}},
+            ["front"],
+        ):
+            with self.subTest(capture=capture):
+                response = self.client.put(
+                    "/surveillance-camera/api/configuration",
+                    json=self._configuration_payload(camera_capture_settings=capture),
+                    headers={"X-CSRF-Token": "test-csrf"},
+                )
+                self.assertEqual(response.status_code, 400)
+
+    def _layout(self, **overrides):
+        return {
+            "id": "porch", "name": "Porch panorama", "width": 1280, "height": 360, "show_labels": True,
+            "tiles": [
+                {"camera_id": "front", "x": 0, "y": 0, "width": 0.5, "height": 1, "crop": [0, 0, 0.5, 1], "fit": "cover"},
+            ],
+            **overrides,
+        }
+
+    def test_stitch_layouts_api_saves_previews_and_streams_custom_layouts(self):
+        import cv2
+        import numpy as np
+
+        self.assertEqual(self.client.get("/surveillance-camera/api/stitch-layouts").status_code, 401)
+        self._login_with_csrf()
+        self.assertEqual(self.client.get("/surveillance-camera/api/stitch-layouts").json, {"layouts": []})
+        self.assertEqual(
+            self.client.put("/surveillance-camera/api/stitch-layouts", json={"layouts": []}).status_code, 403
+        )
+        saved = self.client.put(
+            "/surveillance-camera/api/stitch-layouts",
+            json={"layouts": [self._layout()]},
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertEqual(self.client.get("/surveillance-camera/api/stitch-layouts").json["layouts"][0]["name"], "Porch panorama")
+        # Layouts are kept out of the runtime settings used at startup.
+        self.assertNotIn("stitch_layouts", self.database.load_configuration()["settings"])
+
+        rejected = self.client.put(
+            "/surveillance-camera/api/stitch-layouts",
+            json={"layouts": [self._layout(tiles=[{"camera_id": "ghost", "x": 0, "y": 0, "width": 1, "height": 1}])]},
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+        self.assertEqual(rejected.status_code, 400)
+
+        self._stitched_service()
+        preview = self.client.post(
+            "/surveillance-camera/api/stitch-layouts/preview",
+            json=self._layout(width=640, height=360),
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+        self.assertEqual(preview.status_code, 200)
+        image = cv2.imdecode(np.frombuffer(preview.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(image.shape, (360, 640, 3))
+
+        snapshot = self.client.get("/surveillance-camera/api/live-stitched/snapshot?layout_id=porch")
+        self.assertEqual(snapshot.status_code, 200)
+        image = cv2.imdecode(np.frombuffer(snapshot.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(image.shape, (360, 1280, 3))
+        self.assertEqual(
+            self.client.get("/surveillance-camera/api/live-stitched/snapshot?layout_id=nope").status_code, 404
+        )
+
+    def test_removing_a_camera_prunes_it_from_stitch_layouts(self):
+        self._login_with_csrf()
+        self.database.save_stitch_layouts([self._layout()])
+        payload = self._configuration_payload()
+        payload["cameras"][0]["id"] = "garage"
+        payload["cameras"][0]["password"] = "secret"
+        saved = self.client.put(
+            "/surveillance-camera/api/configuration", json=payload, headers={"X-CSRF-Token": "test-csrf"},
+        )
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertEqual(self.database.load_stitch_layouts(), [])
+
+    def test_orientation_preview_applies_unsaved_rotation_to_raw_frame(self):
+        import cv2
+        import numpy as np
+
+        raw = np.zeros((90, 160, 3), dtype=np.uint8)
+        raw[:20, :40] = (0, 0, 255)  # red block in the top-left corner
+        worker = self.app.extensions["surveillance_service"].workers["front"]
+        url = "/surveillance-camera/api/cameras/front/orientation-preview"
+        self.assertEqual(self.client.get(url).status_code, 401)
+        with self.client.session_transaction() as session:
+            session["authenticated"] = True
+
+        self.assertEqual(self.client.get(url).status_code, 503)  # no raw frame yet
+        worker.get_raw_frame = lambda: raw
+
+        response = self.client.get(f"{url}?rotation=90&straighten=0")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        image = cv2.imdecode(np.frombuffer(response.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(image.shape, (160, 90, 3))
+        self.assertGreater(int(image[5, 85][2]), 200)  # block moved to the top-right
+
+        straightened = self.client.get(f"{url}?rotation=0&straighten=5")
+        image = cv2.imdecode(np.frombuffer(straightened.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(image.shape, (90, 160, 3))
+
+        for query in ("rotation=45", "straighten=90", "rotation=abc"):
+            with self.subTest(query=query):
+                self.assertEqual(self.client.get(f"{url}?{query}").status_code, 400)
+        self.assertEqual(
+            self.client.get("/surveillance-camera/api/cameras/missing/orientation-preview").status_code, 404
+        )
+
+    def test_cleanup_api_reports_status_saves_settings_and_runs_manually(self):
+        from types import SimpleNamespace
+
+        from surveillance.cleanup import _CleanupLock
+
+        self.assertEqual(self.client.get("/surveillance-camera/api/cleanup").status_code, 401)
+        self._login_with_csrf()
+        usage = SimpleNamespace(total=1000, used=500, free=500)
+        with patch("surveillance.cleanup.shutil.disk_usage", return_value=usage):
+            status = self.client.get("/surveillance-camera/api/cleanup")
+            self.assertEqual(status.status_code, 200)
+            self.assertEqual(status.headers["Cache-Control"], "no-store")
+            self.assertEqual(status.json["settings"]["threshold_percent"], 90.0)
+            self.assertEqual(status.json["disk"]["used_percent"], 50.0)
+            self.assertIsNone(status.json["last_run"])
+            self.assertFalse(status.json["running"])
+
+            settings = {"enabled": False, "threshold_percent": 85, "target_percent": 60, "max_age_days": 14}
+            self.assertEqual(
+                self.client.put("/surveillance-camera/api/cleanup/settings", json=settings).status_code, 403
+            )
+            saved = self.client.put(
+                "/surveillance-camera/api/cleanup/settings", json=settings,
+                headers={"X-CSRF-Token": "test-csrf"},
+            )
+            self.assertEqual(saved.status_code, 200, saved.json)
+            self.assertEqual(self.database.load_cleanup_settings()["max_age_days"], 14)
+            # Cleanup settings must not leak into the runtime settings used at startup.
+            self.assertNotIn("disk_cleanup", self.database.load_configuration()["settings"])
+            rejected = self.client.put(
+                "/surveillance-camera/api/cleanup/settings",
+                json={**settings, "target_percent": 84}, headers={"X-CSRF-Token": "test-csrf"},
+            )
+            self.assertEqual(rejected.status_code, 400)
+
+            with _CleanupLock(self.storage):
+                busy = self.client.post(
+                    "/surveillance-camera/api/cleanup/run", headers={"X-CSRF-Token": "test-csrf"}
+                )
+                self.assertEqual(busy.status_code, 409)
+
+            started = self.client.post(
+                "/surveillance-camera/api/cleanup/run", headers={"X-CSRF-Token": "test-csrf"}
+            )
+            self.assertEqual(started.status_code, 202)
+            self.app.extensions["cleanup_thread"].join(timeout=10)
+            status = self.client.get("/surveillance-camera/api/cleanup").json
+        self.assertEqual(status["last_run"]["trigger"], "manual")
+        self.assertEqual(status["last_run"]["status"], "completed")
+        self.assertEqual(status["last_run"]["used_bytes_before"], 500)
+        self.assertEqual(len(status["runs"]), 1)
+
+    def test_playback_timeline_returns_recordings_and_snapshots(self):
+        from surveillance.snapshots import snapshot_path
+
+        base = datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+        event_id = self.database.add_event({
+            "camera_id": "front", "camera_name": "Front Door",
+            "detected_at": "2026-11-29T10:00:05Z", "clip_start": "2026-11-29T10:00:02Z",
+            "clip_end": "2026-11-29T10:00:20+00:00", "duration": 18.0,
+            "video_path": "front/clip.mp4", "thumbnail_path": "front/clip.jpg",
+            "persons": 1, "vehicles": 0, "animals": 0, "classes": {},
+        })
+        self.database.add_event({
+            "camera_id": "front", "camera_name": "Front Door",
+            "detected_at": "2026-11-29T15:00:05Z", "clip_start": "2026-11-29T15:00:02Z",
+            "clip_end": "2026-11-29T15:00:20+00:00", "duration": 18.0,
+            "video_path": "front/later.mp4", "thumbnail_path": "front/later.jpg",
+            "persons": 0, "vehicles": 1, "animals": 0, "classes": {},
+        })
+        for offset in (0, 15, 30):
+            path = snapshot_path(self.storage, "front", base.timestamp() + offset)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"\xff\xd8snapshot")
+
+        start, end = base.timestamp() - 60, base.timestamp() + 3600
+        url = f"/surveillance-camera/api/timeline?camera_id=front&start={start}&end={end}"
+        self.assertEqual(self.client.get(url).status_code, 401)
+        with self.client.session_transaction() as session:
+            session["authenticated"] = True
+        self.assertEqual(self.client.get("/surveillance-camera/playback").status_code, 200)
+
+        data = self.client.get(url).json
+        self.assertEqual([item["id"] for item in data["recordings"]], [event_id])  # later clip is outside
+        recording = data["recordings"][0]
+        self.assertEqual(recording["start"], base.timestamp() + 2)
+        self.assertEqual(recording["end"], base.timestamp() + 20)
+        self.assertEqual(recording["video_url"], f"/surveillance-camera/media/{event_id}/video")
+        self.assertEqual(data["snapshots"], [int(base.timestamp()) + offset for offset in (0, 15, 30)])
+        self.assertEqual(data["snapshot_interval"], 15)
+
+        image = self.client.get(f"/surveillance-camera/api/timeline/snapshot/front/{int(base.timestamp()) + 15}.jpg")
+        self.assertEqual(image.status_code, 200)
+        self.assertEqual(image.mimetype, "image/jpeg")
+        self.assertIn("max-age", image.headers["Cache-Control"])
+        image.close()
+        self.assertEqual(
+            self.client.get(f"/surveillance-camera/api/timeline/snapshot/front/{int(base.timestamp()) + 5}.jpg").status_code,
+            404,
+        )
+        for bad in (
+            "camera_id=ghost&start=0&end=10",
+            "camera_id=..%2F..&start=0&end=10",
+            "camera_id=front&start=10&end=5",
+            f"camera_id=front&start=0&end={49 * 3600}",
+            "camera_id=front&start=abc&end=5",
+        ):
+            with self.subTest(query=bad):
+                self.assertIn(self.client.get(f"/surveillance-camera/api/timeline?{bad}").status_code, (400, 404))
+
+    def test_snapshot_settings_api(self):
+        self._login_with_csrf()
+        service = self.app.extensions["surveillance_service"]
+        service.reload_snapshot_settings = Mock()
+        data = self.client.get("/surveillance-camera/api/snapshots").json
+        self.assertEqual(data["settings"]["interval_seconds"], 15)
+        self.assertEqual(data["storage"]["files"], 0)
+        settings = {"enabled": True, "interval_seconds": 30, "width": 960, "quality": 65, "retention_days": 14}
+        self.assertEqual(self.client.put("/surveillance-camera/api/snapshots", json=settings).status_code, 403)
+        saved = self.client.put("/surveillance-camera/api/snapshots", json=settings, headers={"X-CSRF-Token": "test-csrf"})
+        self.assertEqual(saved.status_code, 200, saved.json)
+        service.reload_snapshot_settings.assert_called_once()
+        self.assertEqual(self.database.load_snapshot_settings()["retention_days"], 14)
+        self.assertNotIn("timeline_snapshots", self.database.load_configuration()["settings"])
+        rejected = self.client.put(
+            "/surveillance-camera/api/snapshots", json={**settings, "width": 1000},
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+        self.assertEqual(rejected.status_code, 400)
 
     def test_login_does_not_redirect_to_external_or_backslash_urls(self):
         response = self.client.post(

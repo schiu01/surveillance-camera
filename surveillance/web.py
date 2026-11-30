@@ -19,11 +19,26 @@ from surveillance.notifications import (
     get_whatsapp_bridge_status,
     send_whatsapp_message,
 )
+from surveillance.cleanup import (
+    CleanupAlreadyRunning, cleanup_running, disk_usage, run_cleanup, validate_cleanup_settings,
+)
+from surveillance.capture_policy import (
+    CameraCaptureSettings, orientation_preview, validate_capture_settings,
+)
+from surveillance.snapshots import (
+    list_snapshots, snapshot_path, snapshot_storage_stats, validate_snapshot_settings,
+)
+from surveillance.stitching import (
+    DEFAULT_LAYOUT, DEFAULT_MAX_WIDTH, LAYOUTS, MAX_OUTPUT_WIDTH, MIN_OUTPUT_WIDTH,
+    CustomLayout, CustomLayoutStitcher, FrameStitcher, StitchSource,
+    validate_custom_layout, validate_custom_layouts,
+)
 from surveillance.time_utils import server_timezone_name
 
 LOGGER = logging.getLogger(__name__)
 APP_PREFIX = "/surveillance-camera"
 web = Blueprint("web", __name__, url_prefix=APP_PREFIX)
+MAX_STITCHED_CAMERAS = 16
 
 
 @web.app_context_processor
@@ -181,6 +196,11 @@ def index():
     return render_template("index.html")
 
 
+@web.get("/playback")
+def playback():
+    return render_template("playback.html")
+
+
 @web.get("/analytics")
 def analytics():
     return render_template("analytics.html")
@@ -212,6 +232,190 @@ def camera_snapshot(camera_id: str):
         mimetype="image/jpeg",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@web.get("/api/cameras/<camera_id>/orientation-preview")
+def camera_orientation_preview(camera_id: str):
+    """Show the camera's current picture with unsaved rotation/straighten settings applied."""
+    worker = _service().workers.get(camera_id)
+    if worker is None:
+        abort(404)
+    try:
+        values = validate_capture_settings({
+            "rotation": int(request.args.get("rotation", "0")),
+            "straighten": float(request.args.get("straighten", "0")),
+        })
+    except ValueError as error:
+        abort(400, description=str(error) or "Rotation and straighten must be numbers.")
+    get_raw_frame = getattr(worker, "get_raw_frame", None)
+    frame = get_raw_frame() if get_raw_frame is not None else None
+    if frame is None:
+        abort(503, description="No camera image is currently available.")
+    jpeg = orientation_preview(frame, CameraCaptureSettings.from_dict(values))
+    return current_app.response_class(
+        jpeg, mimetype="image/jpeg", headers={"Cache-Control": "no-store"},
+    )
+
+
+@web.get("/api/cleanup")
+def cleanup_status():
+    database = _database()
+    storage_dir = _settings().storage_dir
+    removals = database.list_cleanup_runs(limit=1, removals_only=True)
+    try:
+        current = disk_usage(storage_dir)
+    except (OSError, RuntimeError):
+        LOGGER.exception("Unable to read disk usage for %s.", storage_dir)
+        current = None
+    runs = database.list_cleanup_runs(limit=20)
+    response = jsonify({
+        "settings": database.load_cleanup_settings(),
+        "disk": current,
+        "running": cleanup_running(storage_dir),
+        "last_run": runs[0] if runs else None,
+        "last_removal": removals[0] if removals else None,
+        "runs": runs,
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@web.put("/api/cleanup/settings")
+def save_cleanup_settings():
+    _require_csrf_token()
+    try:
+        settings = validate_cleanup_settings(request.get_json(silent=True))
+    except ValueError as error:
+        abort(400, description=str(error))
+    _database().save_cleanup_settings(settings)
+    return jsonify({"saved": True, "settings": settings})
+
+
+@web.post("/api/cleanup/run")
+def start_cleanup():
+    """Start a manual cleanup in the background; the page polls /api/cleanup for the result."""
+    _require_csrf_token()
+    storage_dir = _settings().storage_dir
+    database = _database()
+    if cleanup_running(storage_dir):
+        abort(409, description="A disk cleanup is already running.")
+
+    def run() -> None:
+        try:
+            run_cleanup(storage_dir, database, "manual")
+        except CleanupAlreadyRunning:
+            LOGGER.info("Manual disk cleanup skipped: another cleanup is already running.")
+        except Exception:
+            LOGGER.exception("Manual disk cleanup failed.")
+
+    thread = threading.Thread(target=run, name="manual-disk-cleanup", daemon=True)
+    thread.start()
+    current_app.extensions["cleanup_thread"] = thread
+    return jsonify({"started": True}), 202
+
+
+MAX_TIMELINE_SECONDS = 48 * 3600
+_CAMERA_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _epoch(value: str) -> float:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def _iso(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _timeline_camera(camera_id: str | None) -> str:
+    if not camera_id or not _CAMERA_ID_PATTERN.fullmatch(camera_id):
+        abort(400, description="A valid camera_id is required.")
+    known = {camera["id"] for camera in _database().load_configuration().get("cameras", [])}
+    if camera_id not in known:
+        abort(404, description="Unknown camera.")
+    return camera_id
+
+
+@web.get("/api/timeline")
+def timeline():
+    """Recordings and snapshot times for one camera between start and end (epoch seconds)."""
+    camera_id = _timeline_camera(request.args.get("camera_id"))
+    try:
+        start = float(request.args["start"])
+        end = float(request.args["end"])
+    except (KeyError, ValueError):
+        abort(400, description="start and end must be epoch seconds.")
+    if not (math.isfinite(start) and math.isfinite(end)) or end <= start:
+        abort(400, description="end must be after start.")
+    if end - start > MAX_TIMELINE_SECONDS:
+        abort(400, description="The timeline range cannot exceed 48 hours.")
+    recordings = []
+    for event in _database().events_in_range(camera_id, _iso(start), _iso(end)):
+        try:
+            clip_start, clip_end = _epoch(event["clip_start"]), _epoch(event["clip_end"])
+        except ValueError:
+            LOGGER.warning("Event %s has invalid clip times.", event["id"])
+            continue
+        recordings.append({
+            "id": event["id"],
+            "start": clip_start,
+            "end": max(clip_end, clip_start + 1),
+            "detected_at": _epoch(event["detected_at"]),
+            "duration": event["duration"],
+            "persons": event["persons"],
+            "vehicles": event["vehicles"],
+            "animals": event["animals"],
+            "video_url": url_for("web.video", event_id=event["id"]),
+            "thumbnail_url": url_for("web.thumbnail", event_id=event["id"]),
+        })
+    storage_dir = _settings().storage_dir
+    snapshots = [int(timestamp) for timestamp, _path in list_snapshots(storage_dir, camera_id, start, end)]
+    response = jsonify({
+        "camera_id": camera_id,
+        "start": start,
+        "end": end,
+        "now": time.time(),
+        "recordings": recordings,
+        "snapshots": snapshots,
+        "snapshot_interval": _database().load_snapshot_settings()["interval_seconds"],
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@web.get("/api/timeline/snapshot/<camera_id>/<int:timestamp>.jpg")
+def timeline_snapshot(camera_id: str, timestamp: int):
+    camera_id = _timeline_camera(camera_id)
+    path = snapshot_path(_settings().storage_dir, camera_id, timestamp)
+    if not path.is_file():
+        abort(404)
+    # Snapshot files never change once written, so the browser can keep them while scrubbing.
+    return send_file(path, mimetype="image/jpeg", max_age=7 * 86400, conditional=True)
+
+
+@web.get("/api/snapshots")
+def snapshot_settings():
+    settings = _database().load_snapshot_settings()
+    stats = snapshot_storage_stats(_settings().storage_dir)
+    cameras = len(_database().load_configuration().get("cameras", []))
+    per_day = (
+        stats["average_bytes"] * (86400 / settings["interval_seconds"]) * cameras
+        if stats["average_bytes"] else None
+    )
+    return jsonify({"settings": settings, "storage": stats, "cameras": cameras, "estimated_bytes_per_day": per_day})
+
+
+@web.put("/api/snapshots")
+def save_snapshot_settings():
+    _require_csrf_token()
+    try:
+        settings = validate_snapshot_settings(request.get_json(silent=True))
+    except ValueError as error:
+        abort(400, description=str(error))
+    _database().save_snapshot_settings(settings)
+    reload = getattr(current_app.extensions.get("surveillance_service"), "reload_snapshot_settings", None)
+    if reload is not None:
+        reload()
+    return jsonify({"saved": True, "settings": settings})
 
 
 @web.get("/api/system/memory")
@@ -477,6 +681,7 @@ def configuration_data():
             },
         ),
         "camera_notification_preferences": camera_preferences,
+        "camera_capture_settings": persisted.get("camera_capture_settings", {}),
     })
 
 
@@ -492,6 +697,12 @@ def save_configuration():
     whatsapp_payload = payload.get("whatsapp_notifications")
     notification_schedule_payload = payload.get("notification_schedule")
     camera_preferences_payload = payload.get("camera_notification_preferences")
+    capture_settings_payload = payload.get("camera_capture_settings")
+    if (
+        capture_settings_payload is not None
+        and not isinstance(capture_settings_payload, dict)
+    ):
+        abort(400, description="Camera capture settings must be an object keyed by camera ID.")
     if (
         not isinstance(settings_payload, dict)
         or not isinstance(cameras_payload, list)
@@ -554,6 +765,19 @@ def save_configuration():
         )
     except ValueError as error:
         abort(400, description=str(error))
+    configured_ids = {camera.id for camera in updated.cameras}
+    capture_settings = None
+    if capture_settings_payload is not None:
+        unknown = set(capture_settings_payload) - configured_ids
+        if unknown:
+            abort(400, description="Capture settings must reference a configured camera.")
+        try:
+            capture_settings = {
+                camera_id: validate_capture_settings(capture_settings_payload.get(camera_id))
+                for camera_id in configured_ids
+            }
+        except ValueError as error:
+            abort(400, description=str(error))
     runtime_values = {
         "model_path": updated.model_path,
         "yolo_confidence": updated.yolo_confidence,
@@ -584,11 +808,16 @@ def save_configuration():
         camera_preferences if camera_preferences_payload is not None else None,
         whatsapp_config,
         notification_schedule,
+        capture_settings,
     )
+    _prune_stitch_layouts(configured_ids)
     service = current_app.extensions.get("surveillance_service")
     notification_service = getattr(service, "notifications", None)
     if notification_service is not None:
         notification_service.reload_configuration()
+    reload_capture_settings = getattr(service, "reload_capture_settings", None)
+    if reload_capture_settings is not None:
+        reload_capture_settings()
     return jsonify({"saved": True, "restart_required": True})
 
 
@@ -889,11 +1118,7 @@ def events():
     })
 
 
-@web.get("/live/<camera_id>")
-def live(camera_id: str):
-    worker = _service().workers.get(camera_id)
-    if worker is None:
-        abort(404)
+def _mjpeg_response(get_frame):
     stop_event = threading.Event()
     streams = current_app.extensions.setdefault("live_streams", set())
     streams_lock = current_app.extensions.setdefault("live_streams_lock", threading.Lock())
@@ -903,7 +1128,7 @@ def live(camera_id: str):
     def frames():
         try:
             while not stop_event.is_set():
-                frame = worker.get_frame()
+                frame = get_frame()
                 if frame is None:
                     stop_event.wait(0.25)
                     continue
@@ -916,6 +1141,157 @@ def live(camera_id: str):
     return current_app.response_class(
         stream_with_context(frames()), mimetype="multipart/x-mixed-replace; boundary=frame",
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@web.get("/live/<camera_id>")
+def live(camera_id: str):
+    worker = _service().workers.get(camera_id)
+    if worker is None:
+        abort(404)
+    return _mjpeg_response(worker.get_frame)
+
+
+def _custom_layout_frame_producer(layout: CustomLayout):
+    service = _service()
+    names = {camera["id"]: camera["name"] for camera in service.camera_list()}
+    stitcher = CustomLayoutStitcher(layout)
+    camera_ids = list(dict.fromkeys(tile.camera_id for tile in layout.tiles))
+
+    def get_frame() -> bytes | None:
+        sources = {
+            camera_id: StitchSource(
+                names.get(camera_id, camera_id),
+                service.workers[camera_id].get_frame() if camera_id in service.workers else None,
+            )
+            for camera_id in camera_ids
+        }
+        if all(source.jpeg is None for source in sources.values()):
+            return None
+        return stitcher.stitch(sources)
+
+    return get_frame
+
+
+def _stitch_request():
+    """Validate stitched-view query parameters and return a frame producer."""
+    service = _service()
+    layout_id = request.args.get("layout_id")
+    if layout_id:
+        stored = next(
+            (item for item in _database().load_stitch_layouts() if item["id"] == layout_id),
+            None,
+        )
+        if stored is None:
+            abort(404, description="The selected stitched layout does not exist.")
+        return _custom_layout_frame_producer(CustomLayout.from_dict(stored))
+    names = {camera["id"]: camera["name"] for camera in service.camera_list()}
+    requested = [
+        camera_id for value in request.args.getlist("camera")
+        for camera_id in value.split(",") if camera_id
+    ]
+    camera_ids = list(dict.fromkeys(requested)) or [
+        camera_id for camera_id in names if camera_id in service.workers
+    ]
+    if not camera_ids:
+        abort(404, description="No cameras are available to stitch.")
+    if len(camera_ids) > MAX_STITCHED_CAMERAS:
+        abort(400, description=f"Select up to {MAX_STITCHED_CAMERAS} cameras.")
+    unknown = [camera_id for camera_id in camera_ids if camera_id not in service.workers]
+    if unknown:
+        abort(404, description="One or more selected cameras do not exist.")
+    layout = request.args.get("layout", DEFAULT_LAYOUT)
+    if layout not in LAYOUTS:
+        abort(400, description="Layout must be grid, horizontal, or vertical.")
+    try:
+        max_width = int(request.args.get("width", DEFAULT_MAX_WIDTH))
+    except ValueError:
+        abort(400, description="Width must be a whole number of pixels.")
+    if not MIN_OUTPUT_WIDTH <= max_width <= MAX_OUTPUT_WIDTH:
+        abort(400, description=f"Width must be between {MIN_OUTPUT_WIDTH} and {MAX_OUTPUT_WIDTH}.")
+    stitcher = FrameStitcher(layout, max_width)
+    workers = [(service.workers[camera_id], names.get(camera_id, camera_id)) for camera_id in camera_ids]
+
+    def get_frame() -> bytes | None:
+        sources = [StitchSource(name, worker.get_frame()) for worker, name in workers]
+        if all(source.jpeg is None for source in sources):
+            return None
+        return stitcher.stitch(sources)
+
+    return get_frame
+
+
+def _configured_camera_ids() -> set[str]:
+    return {camera["id"] for camera in _database().load_configuration().get("cameras", [])}
+
+
+def _prune_stitch_layouts(camera_ids: set[str]) -> None:
+    """Drop tiles for removed cameras, and layouts left with no tiles."""
+    layouts = _database().load_stitch_layouts()
+    pruned = []
+    for layout in layouts:
+        tiles = [tile for tile in layout["tiles"] if tile["camera_id"] in camera_ids]
+        if tiles:
+            pruned.append({**layout, "tiles": tiles})
+    if pruned != layouts:
+        _database().save_stitch_layouts(pruned)
+
+
+@web.get("/api/stitch-layouts")
+def stitch_layouts():
+    return jsonify({"layouts": _database().load_stitch_layouts()})
+
+
+@web.put("/api/stitch-layouts")
+def save_stitch_layouts():
+    _require_csrf_token()
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        abort(400, description="Stitched layouts must be sent as a JSON object.")
+    try:
+        layouts = validate_custom_layouts(payload.get("layouts"), _configured_camera_ids())
+    except ValueError as error:
+        abort(400, description=str(error))
+    _database().save_stitch_layouts(layouts)
+    return jsonify({"saved": True, "layouts": layouts})
+
+
+@web.post("/api/stitch-layouts/preview")
+def preview_stitch_layout():
+    """Render an unsaved layout once, so the editor can show exactly what will be streamed."""
+    _require_csrf_token()
+    try:
+        layout = validate_custom_layout(request.get_json(silent=True), _configured_camera_ids())
+    except ValueError as error:
+        abort(400, description=str(error))
+    service = _service()
+    names = {camera["id"]: camera["name"] for camera in service.camera_list()}
+    sources = {
+        tile["camera_id"]: StitchSource(
+            names.get(tile["camera_id"], tile["camera_id"]),
+            service.workers[tile["camera_id"]].get_frame()
+            if tile["camera_id"] in service.workers else None,
+        )
+        for tile in layout["tiles"]
+    }
+    frame = CustomLayoutStitcher(CustomLayout.from_dict(layout)).stitch(sources)
+    return current_app.response_class(
+        frame, mimetype="image/jpeg", headers={"Cache-Control": "no-store"},
+    )
+
+
+@web.get("/live-stitched")
+def live_stitched():
+    return _mjpeg_response(_stitch_request())
+
+
+@web.get("/api/live-stitched/snapshot")
+def stitched_snapshot():
+    frame = _stitch_request()()
+    if frame is None:
+        abort(503, description="No camera image is currently available.")
+    return current_app.response_class(
+        frame, mimetype="image/jpeg", headers={"Cache-Control": "no-store"},
     )
 
 

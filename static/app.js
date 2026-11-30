@@ -308,6 +308,83 @@ async function showTimelineRecordings(
   }
 }
 
+const liveGrid = document.querySelector("#live-grid");
+const viewModeButtons = [...document.querySelectorAll(".view-mode-button")];
+const stitchLayoutSelect = document.querySelector("#stitch-layout");
+const cameraPicker = document.querySelector("#camera-picker");
+const cameraPickerOptions = document.querySelector("#camera-picker-options");
+const cameraPickerAll = document.querySelector("#camera-picker-all");
+const LIVE_PREFS_KEY = "watchtower.liveView";
+const GRID_REFRESH_MS = 700;
+const GRID_RETRY_MS = 3000;
+const MAX_STITCHED_CAMERAS = 16;
+
+function readLivePreferences() {
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(LIVE_PREFS_KEY) || "{}");
+    return {
+      mode: ["single", "grid", "stitched"].includes(stored.mode) ? stored.mode : "single",
+      layout: typeof stored.layout === "string" && stored.layout ? stored.layout : "grid",
+      cameras: Array.isArray(stored.cameras) ? stored.cameras.map(String) : null,
+    };
+  } catch {
+    return { mode: "single", layout: "grid", cameras: null };
+  }
+}
+
+const livePreferences = readLivePreferences();
+let liveViewMode = livePreferences.mode;
+// null means "all cameras", so newly added cameras appear automatically.
+let multiCameraSelection = livePreferences.cameras;
+let gridTiles = new Map();
+let liveViewKey = "";
+let customLayouts = [];
+stitchLayoutSelect.value = livePreferences.layout;
+
+function customLayoutId() {
+  return stitchLayoutSelect.value.startsWith("custom:") ? stitchLayoutSelect.value.slice(7) : "";
+}
+
+async function loadStitchLayouts() {
+  try {
+    const response = await fetch(`${appBase}/api/stitch-layouts`);
+    if (!response.ok) return;
+    customLayouts = (await response.json()).layouts;
+  } catch {
+    return;
+  }
+  const wanted = stitchLayoutSelect.value || livePreferences.layout;
+  stitchLayoutSelect.querySelector("optgroup")?.remove();
+  if (customLayouts.length) {
+    const group = document.createElement("optgroup");
+    group.label = "Custom layouts";
+    customLayouts.forEach(layout => group.append(new Option(layout.name, `custom:${layout.id}`)));
+    stitchLayoutSelect.append(group);
+  }
+  const available = [...stitchLayoutSelect.options].some(option => option.value === wanted);
+  stitchLayoutSelect.value = available ? wanted : "grid";
+}
+
+function saveLivePreferences() {
+  try {
+    window.localStorage.setItem(LIVE_PREFS_KEY, JSON.stringify({
+      mode: liveViewMode, layout: stitchLayoutSelect.value, cameras: multiCameraSelection,
+    }));
+  } catch {
+    // Preferences are a convenience; the view works without storage.
+  }
+}
+
+function cameraConnectionText(camera) {
+  return camera.state === "connected" ? "Connected" : camera.last_error || camera.state;
+}
+
+function selectedMultiCameras() {
+  if (multiCameraSelection === null) return cameras;
+  const selected = cameras.filter(camera => multiCameraSelection.includes(camera.id));
+  return selected;
+}
+
 async function loadCameras(preferredCamera = cameraSelect.value) {
   const response = await fetch(`${appBase}/api/cameras`);
   if (!response.ok) throw new Error("Unable to load camera status.");
@@ -323,62 +400,255 @@ async function loadCameras(preferredCamera = cameraSelect.value) {
     cameraSelect.add(option);
     const link = document.createElement("button");
     link.className = "camera-item";
-    link.innerHTML = `<span class="camera-status ${camera.state === "connected" ? "online" : ""}"></span><span>${escapeHtml(camera.name)}</span>`;
-    link.addEventListener("click", () => { cameraSelect.value = camera.id; showLive(camera.id); });
+    const paused = [
+      camera.motion_active === false ? "Motion off" : "",
+      camera.motion_active !== false && camera.recording_active === false ? "Rec off" : "",
+    ].filter(Boolean);
+    link.innerHTML = `<span class="camera-status ${camera.state === "connected" ? "online" : ""}"></span><span>${escapeHtml(camera.name)}</span>${paused.map(text => `<span class="camera-paused" title="Set by this camera's schedule in Configuration">${text}</span>`).join("")}`;
+    link.addEventListener("click", () => {
+      cameraSelect.value = camera.id;
+      setViewMode("single");
+    });
     cameraList.append(link);
   });
+  if (multiCameraSelection !== null) {
+    multiCameraSelection = multiCameraSelection.filter(id => cameras.some(camera => camera.id === id));
+  }
+  renderCameraPicker();
   if (cameras.length) {
     const cameraId = cameras.some(camera => camera.id === preferredCamera)
       ? preferredCamera : cameras[0].id;
     cameraSelect.value = cameraId;
-    if (cameraId !== preferredCamera || !liveImage.dataset.cameraId) {
-      showLive(cameraId);
-    } else {
-      const camera = cameras.find(item => item.id === cameraId);
-      document.querySelector("#camera-connection").textContent = camera.state === "connected"
-        ? "Connected" : camera.last_error || camera.state;
-    }
   } else {
     cameraSelect.replaceChildren(new Option("No cameras configured", ""));
-    liveImage.removeAttribute("src");
-    liveImage.dataset.cameraId = "";
-    liveToggle.disabled = true;
-    liveImage.classList.add("hidden");
-    liveCaption.classList.add("hidden");
-    placeholder.classList.remove("hidden");
   }
+  renderLiveView();
 }
 
-function showLive(cameraId) {
-  const camera = cameras.find(item => item.id === cameraId);
-  if (!camera) return;
-  document.querySelector("#live-title").textContent = camera.name;
-  document.querySelector("#live-camera-name").textContent = camera.name;
-  document.querySelector("#camera-connection").textContent = camera.state === "connected" ? "Connected" : camera.last_error || camera.state;
-  liveImage.dataset.cameraId = camera.id;
-  liveToggle.disabled = false;
+function renderCameraPicker() {
+  cameraPickerOptions.replaceChildren();
+  cameras.forEach(camera => {
+    const button = document.createElement("button");
+    button.type = "button";
+    const selected = multiCameraSelection === null || multiCameraSelection.includes(camera.id);
+    button.className = `filter-button${selected ? " selected" : ""}`;
+    button.setAttribute("aria-pressed", String(selected));
+    button.innerHTML = `<span class="camera-status ${camera.state === "connected" ? "online" : ""}"></span>${escapeHtml(camera.name)}`;
+    button.addEventListener("click", () => toggleMultiCamera(camera.id));
+    cameraPickerOptions.append(button);
+  });
+  const all = multiCameraSelection === null;
+  cameraPickerAll.classList.toggle("selected", all);
+  cameraPickerAll.setAttribute("aria-pressed", String(all));
+}
+
+function toggleMultiCamera(cameraId) {
+  const current = selectedMultiCameras().map(camera => camera.id);
+  const next = current.includes(cameraId)
+    ? current.filter(id => id !== cameraId)
+    : cameras.map(camera => camera.id).filter(id => id === cameraId || current.includes(id));
+  multiCameraSelection = next.length === cameras.length ? null : next;
+  saveLivePreferences();
+  renderCameraPicker();
+  renderLiveView();
+}
+
+function setViewMode(mode) {
+  liveViewMode = mode;
+  saveLivePreferences();
+  renderLiveView();
+}
+
+function showPlaceholder(title, description) {
+  document.querySelector("#placeholder-title").textContent = title;
+  document.querySelector("#placeholder-description").textContent = description;
+  placeholder.classList.remove("hidden");
+  liveCaption.classList.add("hidden");
+}
+
+function stopSingleStream() {
+  liveImage.removeAttribute("src");
+  liveImage.dataset.cameraId = "";
+  liveImage.classList.add("hidden");
+}
+
+function stopGrid() {
+  gridTiles.forEach(tile => tile.stop());
+  gridTiles = new Map();
+  liveGrid.replaceChildren();
+  liveGrid.classList.add("hidden");
+}
+
+function renderLiveView() {
+  viewModeButtons.forEach(button => {
+    button.setAttribute("aria-pressed", String(button.dataset.viewMode === liveViewMode));
+  });
+  const multi = liveViewMode !== "single";
+  const customLayout = liveViewMode === "stitched"
+    ? customLayouts.find(layout => layout.id === customLayoutId()) : null;
+  cameraPicker.classList.toggle("hidden", !multi || cameras.length === 0 || Boolean(customLayout));
+  document.querySelector("#single-camera-label").classList.toggle("hidden", multi);
+  document.querySelector("#stitch-layout-label").classList.toggle("hidden", liveViewMode !== "stitched");
+  liveToggle.disabled = cameras.length === 0;
   liveToggle.textContent = liveStreamRunning ? "Stop stream" : "Start stream";
   liveToggle.setAttribute("aria-pressed", String(liveStreamRunning));
-  if (liveStreamRunning) {
-    liveImage.removeAttribute("src");
-    liveImage.src = `${appBase}/live/${encodeURIComponent(camera.id)}?t=${Date.now()}`;
-    liveImage.classList.remove("hidden");
-    placeholder.classList.add("hidden");
-    liveCaption.classList.remove("hidden");
-  } else {
-    liveImage.removeAttribute("src");
-    liveImage.classList.add("hidden");
-    placeholder.classList.remove("hidden");
-    document.querySelector("#placeholder-title").textContent = "Live stream stopped";
-    document.querySelector("#placeholder-description").textContent = "Select Start stream to resume viewing. Camera detection and recording continue.";
-    liveCaption.classList.add("hidden");
+
+  const viewCameras = customLayout
+    ? cameras.filter(camera => customLayout.tiles.some(tile => tile.camera_id === camera.id))
+    : multi ? selectedMultiCameras() : cameras.filter(camera => camera.id === cameraSelect.value);
+  const titles = {
+    single: viewCameras[0]?.name || "Choose a camera",
+    grid: "Camera grid",
+    stitched: customLayout ? customLayout.name : "Stitched view",
+  };
+  document.querySelector("#live-title").textContent = titles[liveViewMode];
+
+  if (!cameras.length || !viewCameras.length || !liveStreamRunning) {
+    liveViewKey = "";
+    stopSingleStream();
+    stopGrid();
+    if (!cameras.length) showPlaceholder("Live camera feed", "Add a camera from Configuration to view its live stream.");
+    else if (!viewCameras.length) showPlaceholder("No cameras selected", "Choose one or more cameras to show in this view.");
+    else showPlaceholder("Live stream stopped", "Select Start stream to resume viewing. Camera detection and recording continue.");
+    return;
   }
+
+  placeholder.classList.add("hidden");
+  liveCaption.classList.remove("hidden");
+  const onlineCount = viewCameras.filter(camera => camera.state === "connected").length;
+  document.querySelector("#live-camera-name").textContent = liveViewMode === "single"
+    ? viewCameras[0].name : `${viewCameras.length} ${viewCameras.length === 1 ? "camera" : "cameras"}`;
+  document.querySelector("#camera-connection").textContent = liveViewMode === "single"
+    ? cameraConnectionText(viewCameras[0]) : `${onlineCount} of ${viewCameras.length} connected`;
+
+  // Only rebuild streams when what is being shown changes, so periodic status refreshes do not flicker.
+  // Include the custom layout itself, so edits saved on the Configuration page reload the stream.
+  const key = [
+    liveViewMode, stitchLayoutSelect.value, customLayout ? JSON.stringify(customLayout) : "",
+    ...viewCameras.map(camera => camera.id),
+  ].join("|");
+  if (key === liveViewKey) {
+    if (liveViewMode === "grid") viewCameras.forEach(camera => gridTiles.get(camera.id)?.update(camera));
+    return;
+  }
+  liveViewKey = key;
+
+  if (liveViewMode === "grid") {
+    stopSingleStream();
+    startGrid(viewCameras);
+    return;
+  }
+  stopGrid();
+  liveImage.removeAttribute("src");
+  if (liveViewMode === "single") {
+    liveImage.dataset.cameraId = viewCameras[0].id;
+    liveImage.alt = `${viewCameras[0].name} live stream`;
+    liveImage.src = `${appBase}/live/${encodeURIComponent(viewCameras[0].id)}?t=${Date.now()}`;
+  } else {
+    const parameters = customLayout
+      ? new URLSearchParams({ layout_id: customLayout.id, t: Date.now() })
+      : new URLSearchParams({ layout: stitchLayoutSelect.value, t: Date.now() });
+    if (!customLayout) {
+      viewCameras.slice(0, MAX_STITCHED_CAMERAS).forEach(camera => parameters.append("camera", camera.id));
+    }
+    liveImage.dataset.cameraId = "";
+    liveImage.alt = `Stitched live view of ${viewCameras.map(camera => camera.name).join(", ")}`;
+    liveImage.src = `${appBase}/live-stitched?${parameters}`;
+  }
+  liveImage.classList.remove("hidden");
 }
 
-cameraSelect.addEventListener("change", () => showLive(cameraSelect.value));
+function createGridTile(camera) {
+  const figure = document.createElement("figure");
+  figure.className = "live-grid-tile";
+  const image = document.createElement("img");
+  image.alt = `${camera.name} live view`;
+  const caption = document.createElement("figcaption");
+  const status = document.createElement("span");
+  const name = document.createElement("strong");
+  caption.append(status, name);
+  const missing = document.createElement("span");
+  missing.className = "live-grid-missing";
+  missing.textContent = "Waiting for image…";
+  figure.append(image, missing, caption);
+  figure.addEventListener("dblclick", () => {
+    cameraSelect.value = camera.id;
+    setViewMode("single");
+  });
+  figure.title = "Double-click to open this camera on its own";
+
+  let timer = 0;
+  let stopped = false;
+  // Poll one snapshot at a time: the next request starts only after the previous one finishes,
+  // so slow links and the server's small thread pool are never flooded.
+  const scheduleNext = delay => {
+    if (stopped) return;
+    timer = window.setTimeout(load, document.hidden ? GRID_RETRY_MS : delay);
+  };
+  function load() {
+    if (stopped) return;
+    if (document.hidden) { scheduleNext(GRID_RETRY_MS); return; }
+    image.src = `${appBase}/api/cameras/${encodeURIComponent(camera.id)}/snapshot?t=${Date.now()}`;
+  }
+  image.addEventListener("load", () => {
+    figure.classList.remove("no-image");
+    scheduleNext(GRID_REFRESH_MS);
+  });
+  image.addEventListener("error", () => {
+    figure.classList.add("no-image");
+    missing.textContent = "No image available";
+    scheduleNext(GRID_RETRY_MS);
+  });
+  const update = current => {
+    name.textContent = current.name;
+    status.className = `camera-status ${current.state === "connected" ? "online" : ""}`;
+    status.title = cameraConnectionText(current);
+  };
+  update(camera);
+  figure.classList.add("no-image");
+  load();
+  return {
+    element: figure,
+    update,
+    stop() {
+      stopped = true;
+      window.clearTimeout(timer);
+      image.removeAttribute("src");
+    },
+  };
+}
+
+function startGrid(viewCameras) {
+  stopGrid();
+  const columns = Math.ceil(Math.sqrt(viewCameras.length));
+  liveGrid.style.setProperty("--grid-columns", String(columns));
+  liveGrid.style.setProperty("--grid-columns-narrow", String(Math.min(columns, 2)));
+  viewCameras.forEach(camera => {
+    const tile = createGridTile(camera);
+    gridTiles.set(camera.id, tile);
+    liveGrid.append(tile.element);
+  });
+  liveGrid.classList.remove("hidden");
+}
+
+liveImage.addEventListener("error", () => {
+  if (!liveImage.getAttribute("src")) return;
+  liveViewKey = "";
+  window.setTimeout(() => { if (!liveViewKey) renderLiveView(); }, GRID_RETRY_MS);
+});
+
+viewModeButtons.forEach(button => button.addEventListener("click", () => setViewMode(button.dataset.viewMode)));
+stitchLayoutSelect.addEventListener("change", () => { saveLivePreferences(); renderLiveView(); });
+cameraPickerAll.addEventListener("click", () => {
+  multiCameraSelection = null;
+  saveLivePreferences();
+  renderCameraPicker();
+  renderLiveView();
+});
+cameraSelect.addEventListener("change", () => renderLiveView());
 liveToggle.addEventListener("click", () => {
   liveStreamRunning = !liveStreamRunning;
-  showLive(cameraSelect.value);
+  renderLiveView();
 });
 
 async function loadDates(preferredDate = selectedDate) {
@@ -660,6 +930,10 @@ function openEvent(event) {
   document.querySelector("#dialog-title").textContent = `${event.camera_name} · ${formatTime(event.detected_at)}`;
   document.querySelector("#event-tags").innerHTML = categoryText(event).map(label => `<span class="tag">${escapeHtml(label)}</span>`).join("");
   video.src = event.video_url;
+  // Detection time always falls inside the clip, so Playback opens on this recording.
+  const detectedAt = Date.parse(event.detected_at);
+  document.querySelector("#dialog-playback").href =
+    `${appBase}/playback?${new URLSearchParams({ camera: event.camera_id, t: String(Math.floor(detectedAt / 1000)) })}`;
   dialog.showModal();
   video.play().catch(() => {});
 }
@@ -680,6 +954,7 @@ function escapeHtml(value) {
 
 async function refresh() {
   try {
+    await loadStitchLayouts();
     await loadCameras();
     await loadDates();
   } catch (error) {
@@ -706,6 +981,7 @@ window.setInterval(refreshMemoryUsage, 30000);
 window.setInterval(async () => {
   try {
     const previousCamera = cameraSelect.value;
+    await loadStitchLayouts();
     await loadCameras(previousCamera);
     await loadDates(selectedDate);
     if (selectedDate) await loadEvents(selectedDate, { refresh: true });

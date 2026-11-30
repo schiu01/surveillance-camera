@@ -8,6 +8,8 @@ from collections import deque
 import cv2
 
 from surveillance.audio import AudioCapture
+from surveillance.capture_policy import CameraCaptureSettings, FrameTransformer
+from surveillance.snapshots import SnapshotArchiver
 from surveillance.config import CameraConfig, Settings
 from surveillance.database import EventDatabase
 from surveillance.detection import Detection, MotionDetector, ObjectDetector, annotate
@@ -17,6 +19,7 @@ from surveillance.recorder import (
 )
 
 LOGGER = logging.getLogger(__name__)
+SCHEDULE_CHECK_SECONDS = 15
 
 
 class CameraWorker:
@@ -29,8 +32,10 @@ class CameraWorker:
         finalizer: ClipFinalizer,
         video_encoder: str,
         notifications: EmailNotificationService,
+        snapshots: SnapshotArchiver | None = None,
     ):
         self.camera = camera
+        self.snapshots = snapshots
         self.settings = settings
         self.detector = detector
         self.finalizer = finalizer
@@ -44,6 +49,13 @@ class CameraWorker:
         self.record_animal = bool(
             preferences.get(camera.id, {}).get("record_animal", True)
         )
+        self.capture_settings = CameraCaptureSettings.from_dict(
+            database.load_configuration().get("camera_capture_settings", {}).get(camera.id)
+        )
+        self.transformer = FrameTransformer()
+        self.recording_active = True
+        self.motion_active = True
+        self._schedule_checked = 0.0
         self.motion = MotionDetector(settings.motion_threshold)
         self.audio = AudioCapture(camera.rtsp_url, settings.ffmpeg_path) if settings.audio_enabled else None
         self.recorder = EventRecorder(
@@ -53,6 +65,8 @@ class CameraWorker:
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"camera-{camera.id}")
         self.frame_lock = threading.Lock()
         self.latest_jpeg: bytes | None = None
+        # The most recent frame before rotation/straightening, for orientation previews.
+        self.latest_raw_frame = None
         self.status_lock = threading.Lock()
         self.status = {"state": "starting", "last_error": None, "last_frame": None}
 
@@ -75,9 +89,36 @@ class CameraWorker:
         with self.frame_lock:
             return self.latest_jpeg
 
+    def get_raw_frame(self):
+        """Return the latest captured frame as it came from the camera (not rotated)."""
+        with self.frame_lock:
+            return self.latest_raw_frame
+
     def get_status(self) -> dict[str, str | None]:
         with self.status_lock:
             return dict(self.status)
+
+    def update_capture_settings(self, settings: CameraCaptureSettings) -> None:
+        """Swap in new rotation/schedule settings; the capture loop picks them up next frame."""
+        self.capture_settings = settings
+        self._schedule_checked = 0.0
+
+    def _refresh_schedule(self, now: float) -> None:
+        if now - self._schedule_checked < SCHEDULE_CHECK_SECONDS:
+            return
+        self._schedule_checked = now
+        settings = self.capture_settings
+        recording_active = settings.recording.is_active()
+        motion_active = settings.motion.is_active()
+        if recording_active != self.recording_active or motion_active != self.motion_active:
+            LOGGER.info(
+                "Camera capture schedule changed camera_id=%s recording=%s motion_detection=%s",
+                self.camera.id,
+                "on" if recording_active else "off",
+                "on" if motion_active else "off",
+            )
+        self.recording_active = recording_active
+        self.motion_active = motion_active
 
     def _set_status(self, state: str, error: str | None = None) -> None:
         with self.status_lock:
@@ -110,6 +151,7 @@ class CameraWorker:
             last_health_log = time.monotonic()
             sampled_frames = 0
             buffer: deque[FrameSample] = deque()
+            applied_transform = None
             try:
                 while not self.stop_event.is_set():
                     ok, frame = capture.read()
@@ -123,8 +165,38 @@ class CameraWorker:
                     last_sample = now
                     sampled_frames += 1
                     captured_wall_time = time.time()
-                    motion = self.motion.has_motion(frame)
-                    if (motion or self.recorder.active) and now - last_inference >= self.settings.inference_interval:
+                    settings = self.capture_settings
+                    transform = (settings.rotation, settings.straighten)
+                    if transform != applied_transform:
+                        if applied_transform is not None:
+                            # The frame geometry changed: close the clip and relearn the background.
+                            LOGGER.info(
+                                "Camera image orientation changed camera_id=%s rotation=%s straighten=%s",
+                                self.camera.id, settings.rotation, settings.straighten,
+                            )
+                            if self.recorder.active:
+                                self.recorder.finish(now)
+                            buffer.clear()
+                            self.motion = MotionDetector(self.settings.motion_threshold)
+                            last_detections, last_moving_detections = [], []
+                        applied_transform = transform
+                    with self.frame_lock:
+                        self.latest_raw_frame = frame
+                    if settings.transforms_image:
+                        frame = self.transformer.apply(frame, settings)
+                    if self.snapshots is not None:
+                        # The corrected frame, before detection boxes are drawn on it.
+                        self.snapshots.maybe_capture(self.camera.id, frame, captured_wall_time)
+                    self._refresh_schedule(now)
+                    if not self.recording_active and self.recorder.active:
+                        self.recorder.finish(now)
+                        buffer.clear()
+                    if self.motion_active:
+                        motion = self.motion.has_motion(frame)
+                    else:
+                        motion = False
+                        last_detections, last_moving_detections = [], []
+                    if self.motion_active and (motion or self.recorder.active) and now - last_inference >= self.settings.inference_interval:
                         last_detections = self.detector.detect(frame)
                         last_inference = now
                         last_moving_detections = self.notifications.observe_detections(
@@ -179,7 +251,7 @@ class CameraWorker:
                         buffer.append(sample)
                         while buffer and now - buffer[0].monotonic_time > 3:
                             buffer.popleft()
-                        if moving_recording_detections:
+                        if moving_recording_detections and self.recording_active:
                             self.recorder.start(
                                 list(buffer), moving_recording_detections
                             )
@@ -211,6 +283,7 @@ class CameraService:
         self.settings = settings
         self.database = database
         self.notifications: EmailNotificationService | None = None
+        self.snapshots: SnapshotArchiver | None = None
         self.started = False
         if not settings.cameras:
             LOGGER.warning("No cameras configured; add a camera from the configuration page.")
@@ -226,10 +299,11 @@ class CameraService:
         self.finalizer = ClipFinalizer()
         notifications = EmailNotificationService(database)
         self.notifications = notifications
+        self.snapshots = SnapshotArchiver(settings.storage_dir, database.load_snapshot_settings())
         self.workers = {
             camera.id: CameraWorker(
                 camera, settings, database, self.detector, self.finalizer, video_encoder,
-                notifications,
+                notifications, self.snapshots,
             )
             for camera in settings.cameras
         }
@@ -248,15 +322,30 @@ class CameraService:
             self.finalizer.shutdown()
         if self.notifications is not None:
             self.notifications.close()
+        if self.snapshots is not None:
+            self.snapshots.shutdown()
         self.started = False
 
-    def camera_list(self) -> list[dict[str, str | None]]:
-        return [
-            {
+    def reload_snapshot_settings(self) -> None:
+        if self.snapshots is not None:
+            self.snapshots.update_settings(self.database.load_snapshot_settings())
+
+    def reload_capture_settings(self) -> None:
+        stored = self.database.load_configuration().get("camera_capture_settings", {})
+        for camera_id, worker in self.workers.items():
+            worker.update_capture_settings(CameraCaptureSettings.from_dict(stored.get(camera_id)))
+
+    def camera_list(self) -> list[dict[str, str | bool | None]]:
+        cameras = []
+        for camera in self.settings.cameras:
+            worker = self.workers[camera.id]
+            status = worker.get_status()
+            cameras.append({
                 "id": camera.id,
                 "name": camera.name,
-                "state": self.workers[camera.id].get_status()["state"],
-                "last_error": self.workers[camera.id].get_status()["last_error"],
-            }
-            for camera in self.settings.cameras
-        ]
+                "state": status["state"],
+                "last_error": status["last_error"],
+                "recording_active": worker.recording_active,
+                "motion_active": worker.motion_active,
+            })
+        return cameras

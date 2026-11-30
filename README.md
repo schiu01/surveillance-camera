@@ -16,6 +16,98 @@ bar lists the recordings behind it.
 Recordings removed by disk cleanup remain in the drillthrough history and are
 identified as unavailable, while retained clips link directly to playback.
 
+
+### Multi-camera live view
+
+The Overview live monitor has three view modes:
+
+- **Single** streams one camera as MJPEG (`/surveillance-camera/live/<camera_id>`).
+- **Grid** shows several cameras side by side as separate tiles. Each tile polls
+  that camera's latest snapshot (one request at a time, roughly every 0.7 s, and
+  paused while the tab is hidden), so a large grid does not keep one Gunicorn
+  thread busy per camera. Double-click a tile to open that camera on its own.
+- **Stitched** combines the selected cameras into a single image on the server and
+  sends it as one MJPEG stream (`/surveillance-camera/live-stitched`). The layout
+  can be a grid, side by side, or stacked. Each tile is scaled to fit (with black
+  bars where needed), labelled with the camera name, and shows "No signal" when
+  that camera has no frame. Use this mode when bandwidth or browser connection
+  limits matter, or to show the whole site on a wall display from one URL.
+
+Choose which cameras appear in Grid and Stitched modes with the camera chips
+below the heading. The mode, layout, and camera selection are saved in the
+browser. The stitched stream accepts `camera` (repeatable or comma-separated,
+up to 16 cameras; all cameras by default), `layout` (`grid`, `horizontal`, or
+`vertical`), and `width` (maximum output width in pixels, 320–3840, default 1920).
+`/surveillance-camera/api/live-stitched/snapshot` returns a single stitched JPEG
+and accepts the same parameters.
+
+Besides the built-in grid, side-by-side, and stacked arrangements, you can build
+your own stitched layouts under **Configuration → Stitched layouts**. Choose a
+canvas size (presets include 16:9, 21:9, 32:9 panorama, square, and portrait),
+add camera tiles, drag them into place, resize them from the corner handle, and
+crop each camera to the region you want. Each tile can fill (crop overflow), fit
+inside (letterbox), or stretch. Edges snap to the canvas and to neighbouring
+tiles, arrow keys nudge the selected tile (Shift+arrow resizes), and later tiles
+draw on top of earlier ones. The editor background is an exact server-rendered
+preview. Layouts save separately with **Save layouts**, apply immediately, and
+appear in the Overview's Stitched **Layout** menu (`/live-stitched?layout_id=<id>`).
+Removing a camera removes its tiles from saved layouts.
+
+### Playback timeline
+
+The **Playback** page is a Ring-style footage viewer for one camera at a time.
+A fixed red playhead sits in the middle of a timeline; drag the timeline (or
+scroll it) to move through time, tap to jump, and Ctrl+scroll or the 15m–24h
+buttons to zoom. Labels use server local time.
+
+- **Recordings** are drawn as blocks that span exactly the time they were
+  recorded, coloured by what was detected (person, vehicle, animal/other).
+  Dragging across one scrubs its video frame by frame. **Play** plays the clip
+  and carries on into the next recording; speed is 1×–8×.
+- **Between recordings**, the viewer shows the nearest **timeline snapshot**
+  (the grey band on the timeline). Times with neither show "No footage".
+- **Live** (or dragging to the right edge) switches to the live stream.
+- Keyboard: Space plays/pauses, ←/→ step 15 seconds, Shift+←/→ jump between
+  recordings, L goes live. **Go to date** jumps to a day and shows all 24 hours.
+- The Overview recording dialog has **Open in Playback**, and
+  `/surveillance-camera/playback?camera=<id>&t=<epoch seconds>` links to any moment.
+
+Timeline snapshots are small JPEG stills each camera saves at a regular
+interval (default every 15 s, 1280 px wide, kept 7 days), under
+`SURVEILLANCE_STORAGE/snapshots/<camera>/<UTC date>/<UTC hour>/`. They use the
+camera's corrected orientation and have no detection boxes. Configure them under
+**Configuration → Timeline snapshots** (applies immediately); the panel shows
+storage used and an estimate per day. Snapshots only exist from when this
+feature was installed onward. The hourly disk cleanup removes snapshots past
+their retention, and under space pressure removes whichever is older: the
+oldest recording or the oldest hour of snapshots.
+
+### Per-camera orientation and schedules
+
+Each camera on the Configuration page has:
+
+- **Image orientation**: rotate 90°, 180°, or 270°, and **straighten** by up to
+  ±45° for a slightly tilted camera. Straightening rotates the picture without
+  zooming: the frame keeps its size and aspect ratio, and the small corner gaps
+  are filled with black. The correction is applied as soon as a frame is captured, so
+  motion and object detection, hot zones, recordings, thumbnails, live views,
+  snapshots, and stitched views all use the corrected picture. Check the hot zone
+  again after changing orientation.
+- **Recording schedule** and **Motion detection schedule**, each set to *Always on*,
+  *Always off*, *On only during these times*, or *Off during these times*. A time
+  window has a start, an end, and weekdays, in server local time. A window that
+  ends earlier than it starts runs overnight (its weekday is the day it starts),
+  and a window whose start equals its end covers the whole day.
+  - With **recording off**, motion and object detection and alerts keep running,
+    but no clips are saved. A clip in progress is closed when recording turns off.
+  - With **motion detection off**, the camera runs no motion or object detection,
+    so it neither alerts nor records. The live view keeps working.
+
+Orientation and schedule changes apply to running cameras as soon as the
+configuration is saved, with no restart needed. Schedules are checked every 15
+seconds. The Overview camera list marks cameras whose schedule currently has
+motion detection or recording off.
+
 ## Requirements
 
 - Python 3.10+
@@ -279,13 +371,35 @@ while CPU inference remains full precision.
 
 ## Disk-space cleanup
 
-The application does not delete recordings during normal requests. The
-scheduled cleanup checks the filesystem containing `SURVEILLANCE_STORAGE` and
-does nothing while usage is below 90%. At 90% usage or higher, it removes the
-oldest recorded events (video and thumbnail, plus their database entries) until
-filesystem usage falls to 70%. If all recordings are removed and usage remains
-above 70%, it logs a warning. Schedule the cleanup task hourly using the same
-environment variables as the Gunicorn service:
+The application does not delete recordings during normal requests. A scheduled
+cleanup checks the filesystem containing `SURVEILLANCE_STORAGE` and, at or above
+the **start** level, removes the oldest recorded events (video and thumbnail,
+plus their database entries) until usage falls to the **target** level.
+Optionally, it also deletes recordings older than a maximum age, whatever the
+disk usage. Removed recordings stay in Analytics history, marked as unavailable.
+If every recording is removed and usage is still above the target, the run
+reports it and logs a warning.
+
+Configure it under **Configuration → Disk cleanup** (stored in SQLite, applies
+from the next run, no restart needed):
+
+| Setting | Default | Range |
+| --- | --- | --- |
+| Run scheduled cleanup every hour | on | Turning it off makes the hourly job skip; it still records the check. |
+| Start cleanup at (% disk used) | 90% | 50–99% |
+| Clean down to (% disk used) | 70% | 10% up to 5 points below the start level |
+| Delete recordings older than (days) | 0 (never) | 0–3650 |
+
+The panel shows current disk usage against those levels, plus the last run and
+the last run that actually removed files. For each it gives the time, trigger,
+files and recordings removed, space freed, and disk used before and after. A
+**Recent runs** table lists the last 20 runs; SQLite keeps the most recent 500.
+**Run cleanup now** starts a manual run using the saved settings, even if the
+scheduled cleanup is turned off. A lock file (`SURVEILLANCE_STORAGE/.cleanup.lock`)
+ensures a manual run and the hourly job never overlap.
+
+Schedule the hourly task using the same environment variables as the Gunicorn
+service:
 
 ```cron
 15 * * * * cd /opt/surveillance_camera && . venv/bin/activate && python -m surveillance

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Watchtower · Playback</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='playback-timeline-v1') }}">
+</head>
+<body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
+  <aside class="sidebar">
+    <a class="brand" href="{{ url_for('web.index') }}">
+      <span class="brand-mark">W</span>
+      <span><strong>Watchtower</strong><small>CAMERA SECURITY</small></span>
+    </a>
+    <div class="sidebar-section">
+      <p class="section-label">MONITORING</p>
+      <a class="nav-link" href="{{ url_for('web.index') }}"><span class="nav-icon">◫</span> Overview</a>
+      <a class="nav-link active" href="{{ url_for('web.playback') }}"><span class="nav-icon">▶</span> Playback</a>
+      <a class="nav-link" href="{{ url_for('web.analytics') }}"><span class="nav-icon">▥</span> Analytics</a>
+      <a class="nav-link" href="{{ url_for('web.configuration') }}"><span class="nav-icon">⚙</span> Configuration</a>
+    </div>
+    <div class="sidebar-bottom">
+      <div class="retention-note"><span class="status-dot"></span><span>Storage-aware recording cleanup</span></div>
+      <form method="post" action="{{ url_for('web.logout') }}"><button class="nav-link logout-button" type="submit"><span class="nav-icon">↪</span> Sign out</button></form>
+    </div>
+  </aside>
+
+  <main class="main-content playback-page">
+    <header class="topbar">
+      <div><p class="eyebrow">FOOTAGE</p><h1>Playback</h1></div>
+      <div class="playback-topbar-controls">
+        <div id="pb-cameras" class="view-mode" role="group" aria-label="Camera"></div>
+        <label class="camera-select-label" for="pb-date">Go to date<input id="pb-date" type="date"></label>
+      </div>
+    </header>
+
+    <section class="panel playback-panel">
+      <div class="pb-viewport" id="pb-viewport">
+        <video id="pb-video" class="pb-media hidden" playsinline muted preload="auto"></video>
+        <img id="pb-image" class="pb-media hidden" alt="">
+        <div id="pb-empty" class="pb-empty"><strong id="pb-empty-title">Loading…</strong><span id="pb-empty-detail"></span></div>
+        <div class="pb-badge" id="pb-badge"><span class="pb-badge-dot"></span><span id="pb-badge-text">LIVE</span></div>
+        <div class="pb-time" id="pb-time"></div>
+      </div>
+
+      <div class="pb-controls">
+        <div class="pb-transport">
+          <button type="button" id="pb-prev" class="pb-button" title="Previous recording (Shift+←)" aria-label="Previous recording">⏮</button>
+          <button type="button" id="pb-back" class="pb-button" title="Back 15 seconds (←)" aria-label="Back 15 seconds">−15s</button>
+          <button type="button" id="pb-play" class="pb-button pb-play" title="Play / pause (Space)" aria-label="Play">▶</button>
+          <button type="button" id="pb-forward" class="pb-button" title="Forward 15 seconds (→)" aria-label="Forward 15 seconds">+15s</button>
+          <button type="button" id="pb-next" class="pb-button" title="Next recording (Shift+→)" aria-label="Next recording">⏭</button>
+          <button type="button" id="pb-live" class="pb-button pb-live" title="Jump to live (L)">● Live</button>
+        </div>
+        <div class="pb-options">
+          <button type="button" id="pb-mute" class="pb-button" aria-pressed="true" title="Sound">🔇</button>
+          <label class="camera-select-label" for="pb-speed">Speed
+            <select id="pb-speed"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+          </label>
+          <div class="view-mode" role="group" aria-label="Timeline zoom" id="pb-zoom">
+            <button type="button" class="view-mode-button" data-span="900">15m</button>
+            <button type="button" class="view-mode-button" data-span="3600">1h</button>
+            <button type="button" class="view-mode-button" data-span="10800">3h</button>
+            <button type="button" class="view-mode-button" data-span="43200">12h</button>
+            <button type="button" class="view-mode-button" data-span="86400">24h</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="pb-timeline-wrap">
+        <canvas id="pb-timeline" class="pb-timeline" tabindex="0" role="slider" aria-label="Timeline. Drag or use arrow keys to move through time."></canvas>
+        <div class="pb-legend">
+          <span><i class="pb-key pb-key-person"></i>Person</span>
+          <span><i class="pb-key pb-key-vehicle"></i>Vehicle</span>
+          <span><i class="pb-key pb-key-animal"></i>Animal / other</span>
+          <span><i class="pb-key pb-key-snapshot"></i>Snapshots</span>
+          <span class="pb-hint">Drag the timeline, scroll to move, Ctrl+scroll to zoom</span>
+        </div>
+      </div>
+
+      <div id="pb-info" class="pb-info hidden">
+        <img id="pb-info-thumb" alt="">
+        <div>
+          <strong id="pb-info-title"></strong>
+          <span id="pb-info-detail" class="muted"></span>
+        </div>
+        <a id="pb-info-download" class="timeline-refresh" download>Download clip</a>
+      </div>
+    </section>
+  </main>
+  <script src="{{ url_for('static', filename='playback.js', v='playback-timeline-v1') }}" defer></script>
+</body>
+</html>

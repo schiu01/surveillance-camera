@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Watchtower · Analytics</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='alert-thumbnail-v1') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='playback-timeline-v1') }}">
 </head>
 <body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
   <aside class="sidebar">
@@ -15,6 +15,7 @@
     <div class="sidebar-section">
       <p class="section-label">MONITORING</p>
       <a class="nav-link" href="{{ url_for('web.index') }}"><span class="nav-icon">◫</span> Overview</a>
+      <a class="nav-link" href="{{ url_for('web.playback') }}"><span class="nav-icon">▶</span> Playback</a>
       <a class="nav-link active" href="{{ url_for('web.analytics') }}"><span class="nav-icon">▥</span> Analytics</a>
       <a class="nav-link" href="{{ url_for('web.configuration') }}"><span class="nav-icon">⚙</span> Configuration</a>
     </div>
@@ -116,6 +117,6 @@
       <p id="analytics-updated" class="analytics-updated"></p>
     </section>
   </main>
-  <script src="{{ url_for('static', filename='analytics.js', v='analytics-drillthrough-v1') }}" defer></script>
+  <script src="{{ url_for('static', filename='analytics.js', v='playback-timeline-v1') }}" defer></script>
 </body>
 </html>

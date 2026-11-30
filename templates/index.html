@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Watchtower · Camera surveillance</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='camera-hot-zone-preview-v3') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='playback-timeline-v1') }}">
 </head>
 <body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
   <aside class="sidebar">
@@ -15,6 +15,7 @@
     <div class="sidebar-section">
       <p class="section-label">MONITORING</p>
       <a class="nav-link active" id="nav-overview" href="{{ url_for('web.index') }}"><span class="nav-icon">◫</span> Overview</a>
+      <a class="nav-link" href="{{ url_for('web.playback') }}"><span class="nav-icon">▶</span> Playback</a>
       <a class="nav-link" href="{{ url_for('web.analytics') }}"><span class="nav-icon">▥</span> Analytics</a>
       <a class="nav-link" href="{{ url_for('web.configuration') }}"><span class="nav-icon">⚙</span> Configuration</a>
       <div class="camera-heading"><p class="section-label">CAMERAS</p><span id="camera-count" class="count-pill">0</span></div>
@@ -39,17 +40,35 @@
       <div class="panel-heading">
         <div><p class="eyebrow">LIVE MONITOR</p><h2 id="live-title">Choose a camera</h2></div>
         <div class="live-controls">
-          <button type="button" id="live-toggle" class="stream-control" aria-pressed="true" disabled>Stop stream</button>
-          <label class="camera-select-label" for="live-camera">Camera
+          <div class="view-mode" role="group" aria-label="Live view mode">
+            <button type="button" class="view-mode-button" data-view-mode="single" aria-pressed="true">Single</button>
+            <button type="button" class="view-mode-button" data-view-mode="grid" aria-pressed="false">Grid</button>
+            <button type="button" class="view-mode-button" data-view-mode="stitched" aria-pressed="false" title="Combine cameras into one image on the server">Stitched</button>
+          </div>
+          <label id="stitch-layout-label" class="camera-select-label hidden" for="stitch-layout">Layout
+            <select id="stitch-layout">
+              <option value="grid">Grid</option>
+              <option value="horizontal">Side by side</option>
+              <option value="vertical">Stacked</option>
+            </select>
+          </label>
+          <label id="single-camera-label" class="camera-select-label" for="live-camera">Camera
             <select id="live-camera"><option value="">Loading…</option></select>
           </label>
+          <button type="button" id="live-toggle" class="stream-control" aria-pressed="true" disabled>Stop stream</button>
         </div>
+      </div>
+      <div id="camera-picker" class="camera-picker hidden" role="group" aria-label="Cameras shown in the live view">
+        <span class="filter-label">Show cameras</span>
+        <div id="camera-picker-options" class="camera-picker-options"></div>
+        <button type="button" id="camera-picker-all" class="clear-filters">All cameras</button>
       </div>
       <div id="live-placeholder" class="live-placeholder">
         <div class="placeholder-icon">◉</div><strong id="placeholder-title">Live camera feed</strong>
         <span id="placeholder-description">Select a camera to view its live stream.</span>
       </div>
       <img id="live-image" class="live-image hidden" alt="Selected camera live stream">
+      <div id="live-grid" class="live-grid hidden"></div>
       <div id="live-caption" class="live-caption hidden"><span class="live-dot"></span> LIVE <span id="live-camera-name"></span><span class="caption-spacer"></span><span id="camera-connection">Connecting</span></div>
     </section>
 
@@ -106,10 +125,10 @@
   </main>
 
   <dialog id="video-dialog" class="video-dialog">
-    <div class="dialog-heading"><div><p class="eyebrow">EVENT PLAYBACK</p><h2 id="dialog-title">Recording</h2></div><button id="dialog-close" class="icon-button" aria-label="Close">×</button></div>
+    <div class="dialog-heading"><div><p class="eyebrow">EVENT PLAYBACK</p><h2 id="dialog-title">Recording</h2></div><a id="dialog-playback" class="timeline-refresh dialog-playback-link">Open in Playback</a><button id="dialog-close" class="icon-button" aria-label="Close">×</button></div>
     <video id="event-video" controls playsinline></video>
     <div id="event-tags" class="event-tags"></div>
   </dialog>
-  <script src="{{ url_for('static', filename='app.js', v='camera-hot-zone-preview-v3') }}" defer></script>
+  <script src="{{ url_for('static', filename='app.js', v='playback-timeline-v1') }}" defer></script>
 </body>
 </html>

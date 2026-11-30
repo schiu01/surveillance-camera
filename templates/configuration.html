@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <title>Watchtower · Configuration</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='camera-hot-zone-preview-v3') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='playback-timeline-v1') }}">
 </head>
 <body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
   <aside class="sidebar">
@@ -16,6 +16,7 @@
     <div class="sidebar-section">
       <p class="section-label">MONITORING</p>
       <a class="nav-link" href="{{ url_for('web.index') }}"><span class="nav-icon">◫</span> Overview</a>
+      <a class="nav-link" href="{{ url_for('web.playback') }}"><span class="nav-icon">▶</span> Playback</a>
       <a class="nav-link" href="{{ url_for('web.analytics') }}"><span class="nav-icon">▥</span> Analytics</a>
       <a class="nav-link active" href="{{ url_for('web.configuration') }}"><span class="nav-icon">⚙</span> Configuration</a>
     </div>
@@ -28,7 +29,11 @@
   <main class="main-content configuration-page">
     <header class="topbar">
       <div><p class="eyebrow">APPLICATION SETTINGS</p><h1>Configuration</h1></div>
-      <a class="back-overview" href="{{ url_for('web.index') }}">← Overview</a>
+      <div class="configuration-topbar-actions">
+        <button type="button" id="expand-sections" class="timeline-refresh">Expand all</button>
+        <button type="button" id="collapse-sections" class="timeline-refresh">Collapse all</button>
+        <a class="back-overview" href="{{ url_for('web.index') }}">← Overview</a>
+      </div>
     </header>
     <p id="configuration-message" class="configuration-message hidden" role="status"></p>
     <form id="configuration-form">
@@ -47,6 +52,89 @@
           <label>Wait after object disappears (seconds)<input name="event_absence_seconds" type="number" min="3" step="1" required></label>
           <label>FFmpeg executable<input name="ffmpeg_path" type="text" required></label>
           <label class="configuration-checkbox"><input name="audio_enabled" type="checkbox"> Include camera audio in recordings when available</label>
+        </div>
+      </section>
+
+      <section class="panel configuration-panel cleanup-configuration" id="disk-cleanup">
+        <div class="chart-heading">
+          <div><p class="eyebrow">STORAGE</p><h2>Disk cleanup</h2></div>
+          <span class="chart-caption">Saved separately · applies from the next run</span>
+        </div>
+        <p class="muted configuration-help">The scheduled cleanup runs every hour. When disk usage reaches the start level, it deletes the oldest recordings until usage falls to the target. You can also delete recordings once they reach a maximum age. Deleted recordings stay in Analytics history, marked as unavailable. <strong>Run cleanup now</strong> applies these rules immediately, even if scheduled cleanup is turned off.</p>
+        <div class="cleanup-status">
+          <div class="cleanup-card">
+            <p class="eyebrow">DISK NOW</p>
+            <strong id="cleanup-disk-percent">–</strong>
+            <div class="cleanup-meter" aria-hidden="true">
+              <span id="cleanup-disk-bar"></span>
+              <i id="cleanup-target-mark" title="Clean down to"></i>
+              <i id="cleanup-threshold-mark" title="Start cleanup at"></i>
+            </div>
+            <span id="cleanup-disk-detail" class="muted"></span>
+          </div>
+          <div class="cleanup-card">
+            <p class="eyebrow">LAST RUN</p>
+            <strong id="cleanup-last-time">Never</strong>
+            <span id="cleanup-last-outcome" class="muted"></span>
+            <span id="cleanup-last-sizes" class="muted"></span>
+          </div>
+          <div class="cleanup-card">
+            <p class="eyebrow">LAST RUN THAT REMOVED FILES</p>
+            <strong id="cleanup-removal-time">None yet</strong>
+            <span id="cleanup-removal-counts" class="muted"></span>
+            <span id="cleanup-removal-sizes" class="muted"></span>
+          </div>
+        </div>
+        <div class="configuration-fields cleanup-fields">
+          <label class="configuration-checkbox"><input id="cleanup-enabled" type="checkbox"> Run scheduled cleanup every hour</label>
+          <label>Start cleanup at (% disk used)<input id="cleanup-threshold" type="number" min="50" max="99" step="0.5" required></label>
+          <label>Clean down to (% disk used)<input id="cleanup-target" type="number" min="10" max="94" step="0.5" required></label>
+          <label>Delete recordings older than (days, 0 = never)<input id="cleanup-max-age" type="number" min="0" max="3650" step="1" required></label>
+        </div>
+        <div class="stitch-save-row">
+          <button type="button" id="cleanup-save" class="button button-primary">Save cleanup settings</button>
+          <button type="button" id="cleanup-run" class="timeline-refresh">Run cleanup now</button>
+          <span id="cleanup-status" class="whatsapp-bridge-status" role="status"></span>
+        </div>
+        <details class="cleanup-history">
+          <summary>Recent runs</summary>
+          <div class="cleanup-history-scroll">
+            <table>
+              <thead><tr><th scope="col">Started</th><th scope="col">Trigger</th><th scope="col">Result</th><th scope="col">Files removed</th><th scope="col">Space freed</th><th scope="col">Disk used before → after</th></tr></thead>
+              <tbody id="cleanup-history-rows"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+
+      <section class="panel configuration-panel snapshot-configuration" id="timeline-snapshots">
+        <div class="chart-heading">
+          <div><p class="eyebrow">PLAYBACK</p><h2>Timeline snapshots</h2></div>
+          <span class="chart-caption">Saved separately · applies immediately</span>
+        </div>
+        <p class="muted configuration-help">Each camera saves a small still image at a regular interval. On the Playback page, these fill the gaps between recordings, so dragging the timeline always shows what the camera saw. Snapshots use the camera's corrected orientation and carry no detection boxes. Snapshots older than the retention period are deleted by the hourly disk cleanup, which can also remove the oldest snapshots when the disk is full.</p>
+        <div class="cleanup-status snapshot-status">
+          <div class="cleanup-card"><p class="eyebrow">STORED NOW</p><strong id="snapshot-stored">–</strong><span id="snapshot-files" class="muted"></span></div>
+          <div class="cleanup-card"><p class="eyebrow">ESTIMATED PER DAY</p><strong id="snapshot-per-day">–</strong><span id="snapshot-per-day-detail" class="muted"></span></div>
+          <div class="cleanup-card"><p class="eyebrow">AT FULL RETENTION</p><strong id="snapshot-retained">–</strong><span class="muted">Estimated space once the retention period fills up</span></div>
+        </div>
+        <div class="configuration-fields cleanup-fields">
+          <label class="configuration-checkbox"><input id="snapshot-enabled" type="checkbox"> Save timeline snapshots</label>
+          <label>Every (seconds)<input id="snapshot-interval" type="number" min="5" max="600" step="1" required></label>
+          <label>Image width
+            <select id="snapshot-width">
+              <option value="640">640 px</option>
+              <option value="960">960 px</option>
+              <option value="1280">1280 px</option>
+              <option value="1920">1920 px</option>
+            </select>
+          </label>
+          <label>JPEG quality (40–95)<input id="snapshot-quality" type="number" min="40" max="95" step="1" required></label>
+          <label>Keep for (days)<input id="snapshot-retention" type="number" min="1" max="365" step="1" required></label>
+        </div>
+        <div class="stitch-save-row">
+          <button type="button" id="snapshot-save" class="button button-primary">Save snapshot settings</button>
+          <span id="snapshot-status" class="whatsapp-bridge-status" role="status"></span>
         </div>
       </section>
 
@@ -122,10 +210,98 @@
       <section class="panel configuration-panel camera-configuration">
         <div class="chart-heading">
           <div><p class="eyebrow">CAMERA SOURCES</p><h2>Manage cameras</h2></div>
-          <button type="button" id="add-camera" class="timeline-refresh">Add camera</button>
+          <div class="camera-config-actions">
+            <button type="button" id="expand-cameras" class="timeline-refresh">Expand cameras</button>
+            <button type="button" id="collapse-cameras" class="timeline-refresh">Collapse cameras</button>
+            <button type="button" id="add-camera" class="timeline-refresh">Add camera</button>
+          </div>
         </div>
         <p class="muted configuration-help">Camera passwords are never shown after saving. Leave a saved password field blank to keep it unchanged. Set each camera's rectangular hot zone with the X1/Y1 and X2/Y2 sliders; the sample SVG and captured camera image both show the selected area. Select Take snapshot to capture a still image from a saved, connected camera. Alerts require actual centroid movement and a selected person or vehicle bounding box overlapping the zone. Box resizing alone does not count as movement.</p>
         <div id="camera-config-list" class="camera-config-list"></div>
+      </section>
+
+      <section class="panel configuration-panel stitch-layout-configuration" id="stitch-layouts">
+        <div class="chart-heading">
+          <div><p class="eyebrow">LIVE MONITOR</p><h2>Stitched layouts</h2></div>
+          <span class="chart-caption">Saved separately · applies immediately</span>
+        </div>
+        <p class="muted configuration-help">Build your own stitched picture. Add camera tiles, drag them into place, resize them from the corner handle, and crop each camera to the area you want; edges snap to the canvas and to other tiles. Later tiles sit on top of earlier ones, so tiles can overlap. The background is an exact server-rendered preview of what the stream will show. Saved layouts appear under <strong>Stitched → Layout</strong> on the Overview page.</p>
+        <div class="stitch-toolbar">
+          <label class="stitch-layout-picker">Layout
+            <select id="stitch-layout-select"></select>
+          </label>
+          <button type="button" id="stitch-layout-new" class="timeline-refresh">New layout</button>
+          <button type="button" id="stitch-layout-duplicate" class="timeline-refresh">Duplicate</button>
+          <button type="button" id="stitch-layout-delete" class="camera-remove-button">Delete layout</button>
+        </div>
+        <p id="stitch-empty" class="muted hidden">No stitched layouts yet. Select <strong>New layout</strong> to start.</p>
+        <div id="stitch-editor" class="stitch-editor hidden">
+          <div class="configuration-fields stitch-layout-fields">
+            <label>Layout name<input id="stitch-name" type="text" maxlength="60"></label>
+            <label>Canvas size
+              <select id="stitch-size-preset">
+                <option value="1920x1080">1920 × 1080 (16:9)</option>
+                <option value="3840x1080">3840 × 1080 (32:9 panorama)</option>
+                <option value="2560x1080">2560 × 1080 (21:9)</option>
+                <option value="1920x1920">1920 × 1920 (square)</option>
+                <option value="1080x1920">1080 × 1920 (portrait)</option>
+                <option value="custom">Custom…</option>
+              </select>
+            </label>
+            <label>Width (px)<input id="stitch-width" type="number" min="160" max="3840" step="2"></label>
+            <label>Height (px)<input id="stitch-height" type="number" min="160" max="3840" step="2"></label>
+            <label class="configuration-checkbox"><input id="stitch-labels" type="checkbox"> Show camera names on tiles</label>
+          </div>
+          <div class="stitch-toolbar">
+            <label class="stitch-layout-picker">Camera
+              <select id="stitch-add-camera"></select>
+            </label>
+            <button type="button" id="stitch-add-tile" class="timeline-refresh">Add camera tile</button>
+            <button type="button" id="stitch-arrange" class="timeline-refresh">Arrange tiles as grid</button>
+            <span id="stitch-preview-status" class="muted stitch-preview-status" role="status"></span>
+          </div>
+          <div class="stitch-stage-wrap">
+            <div id="stitch-stage" class="stitch-stage">
+              <img id="stitch-preview" class="stitch-preview" alt="Server-rendered preview of the stitched layout">
+            </div>
+          </div>
+          <div id="stitch-tile-panel" class="stitch-tile-panel hidden">
+            <div class="stitch-tile-heading">
+              <strong id="stitch-tile-title">Selected tile</strong>
+              <div class="stitch-tile-actions">
+                <button type="button" id="stitch-tile-front" class="timeline-refresh">Bring to front</button>
+                <button type="button" id="stitch-tile-back" class="timeline-refresh">Send to back</button>
+                <button type="button" id="stitch-tile-fill" class="timeline-refresh">Fill canvas</button>
+                <button type="button" id="stitch-tile-remove" class="camera-remove-button">Remove tile</button>
+              </div>
+            </div>
+            <div class="configuration-fields stitch-tile-fields">
+              <label>Camera<select id="stitch-tile-camera"></select></label>
+              <label>Fit
+                <select id="stitch-tile-fit">
+                  <option value="cover">Fill tile (crop overflow)</option>
+                  <option value="contain">Fit inside tile (letterbox)</option>
+                  <option value="stretch">Stretch to tile</option>
+                </select>
+              </label>
+              <label>X (%)<input data-tile-field="x" type="number" min="0" max="100" step="0.1"></label>
+              <label>Y (%)<input data-tile-field="y" type="number" min="0" max="100" step="0.1"></label>
+              <label>Width (%)<input data-tile-field="width" type="number" min="2" max="100" step="0.1"></label>
+              <label>Height (%)<input data-tile-field="height" type="number" min="2" max="100" step="0.1"></label>
+            </div>
+            <p class="muted capture-schedule-help">Crop selects the part of the camera image shown in this tile (0% = left/top edge, 100% = right/bottom edge).</p>
+            <div class="camera-hot-zone-coordinates stitch-crop-fields">
+              <label>Crop left (%)<input data-crop-index="0" type="range" min="0" max="98" step="0.5"><output></output></label>
+              <label>Crop top (%)<input data-crop-index="1" type="range" min="0" max="98" step="0.5"><output></output></label>
+              <label>Crop right (%)<input data-crop-index="2" type="range" min="2" max="100" step="0.5"><output></output></label>
+              <label>Crop bottom (%)<input data-crop-index="3" type="range" min="2" max="100" step="0.5"><output></output></label>
+            </div>
+          </div>
+        </div>
+        <div class="stitch-save-row">
+          <button type="button" id="stitch-save" class="button button-primary">Save layouts</button>
+          <span id="stitch-save-status" class="whatsapp-bridge-status" role="status"></span>
+        </div>
       </section>
 
       <section class="panel configuration-panel startup-note">
@@ -139,6 +315,10 @@
       </div>
     </form>
   </main>
-  <script src="{{ url_for('static', filename='configuration.js', v='camera-hot-zone-preview-v3') }}" defer></script>
+  <script src="{{ url_for('static', filename='config-sections.js', v='playback-timeline-v1') }}" defer></script>
+  <script src="{{ url_for('static', filename='configuration.js', v='playback-timeline-v1') }}" defer></script>
+  <script src="{{ url_for('static', filename='snapshot-settings.js', v='playback-timeline-v1') }}" defer></script>
+  <script src="{{ url_for('static', filename='cleanup.js', v='playback-timeline-v1') }}" defer></script>
+  <script src="{{ url_for('static', filename='stitch-layouts.js', v='playback-timeline-v1') }}" defer></script>
 </body>
 </html>

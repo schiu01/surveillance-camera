@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from surveillance.capture_policy import default_capture_settings
 from surveillance.time_utils import server_timezone_name
 
 
@@ -14,6 +15,14 @@ DEFAULT_NOTIFICATION_SCHEDULE = {
         for day in range(7)
     },
 }
+
+DEFAULT_CLEANUP_SETTINGS = {
+    "enabled": True,
+    "threshold_percent": 90.0,
+    "target_percent": 70.0,
+    "max_age_days": 0,
+}
+CLEANUP_HISTORY_LIMIT = 500
 
 
 class EventDatabase:
@@ -159,6 +168,51 @@ class EventDatabase:
                     hot_zone_y1 REAL NOT NULL DEFAULT 0.7,
                     hot_zone_x2 REAL NOT NULL DEFAULT 1.0,
                     hot_zone_y2 REAL NOT NULL DEFAULT 1.0,
+                    FOREIGN KEY(camera_id) REFERENCES camera_configs(id) ON DELETE CASCADE
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cleanup_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    trigger TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    error TEXT,
+                    events_removed INTEGER NOT NULL DEFAULT 0,
+                    files_removed INTEGER NOT NULL DEFAULT 0,
+                    bytes_freed INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NOT NULL,
+                    used_bytes_before INTEGER NOT NULL,
+                    used_bytes_after INTEGER NOT NULL,
+                    used_percent_before REAL NOT NULL,
+                    used_percent_after REAL NOT NULL,
+                    threshold_percent REAL NOT NULL,
+                    target_percent REAL NOT NULL,
+                    max_age_days INTEGER NOT NULL DEFAULT 0,
+                    duration_seconds REAL NOT NULL DEFAULT 0,
+                    snapshots_removed INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cleanup_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(cleanup_runs)")
+            }
+            if "snapshots_removed" not in cleanup_columns:
+                connection.execute(
+                    "ALTER TABLE cleanup_runs ADD COLUMN snapshots_removed INTEGER NOT NULL DEFAULT 0"
+                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS cleanup_runs_started_idx ON cleanup_runs(started_at)"
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS camera_capture_settings (
+                    camera_id TEXT PRIMARY KEY,
+                    settings_json TEXT NOT NULL,
                     FOREIGN KEY(camera_id) REFERENCES camera_configs(id) ON DELETE CASCADE
                 )
                 """
@@ -458,8 +512,17 @@ class EventDatabase:
                     """
                 )
             ]
+            capture_settings = {
+                row["camera_id"]: json.loads(row["settings_json"])
+                for row in connection.execute(
+                    "SELECT camera_id, settings_json FROM camera_capture_settings"
+                )
+            }
         if not settings:
             return {}
+        stitch_layouts = settings.pop("stitch_layouts", [])
+        settings.pop("disk_cleanup", None)
+        settings.pop("timeline_snapshots", None)
         email_notifications = settings.pop("email_notifications", {})
         whatsapp_notifications = settings.pop("whatsapp_notifications", {})
         notification_schedule = settings.pop(
@@ -473,7 +536,29 @@ class EventDatabase:
             "whatsapp_notifications": whatsapp_notifications,
             "notification_schedule": notification_schedule,
             "camera_notification_preferences": notification_preferences,
+            "camera_capture_settings": {
+                camera["id"]: capture_settings.get(camera["id"], default_capture_settings())
+                for camera in cameras
+            },
+            "stitch_layouts": stitch_layouts,
         }
+
+    def load_stitch_layouts(self) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM app_settings WHERE key = 'stitch_layouts'"
+            ).fetchone()
+        return json.loads(row["value"]) if row else []
+
+    def save_stitch_layouts(self, layouts: list[dict[str, Any]]) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO app_settings(key, value) VALUES ('stitch_layouts', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (json.dumps(layouts),),
+            )
 
     def save_configuration(
         self,
@@ -483,8 +568,15 @@ class EventDatabase:
         camera_notification_preferences: list[dict[str, Any]] | None = None,
         whatsapp_notifications: dict[str, Any] | None = None,
         notification_schedule: dict[str, Any] | None = None,
+        camera_capture_settings: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         with self.connect() as connection:
+            existing_capture_settings = {
+                row["camera_id"]: row["settings_json"]
+                for row in connection.execute(
+                    "SELECT camera_id, settings_json FROM camera_capture_settings"
+                )
+            }
             existing_passwords = {
                 row["id"]: row["password"]
                 for row in connection.execute("SELECT id, password FROM camera_configs")
@@ -559,6 +651,24 @@ class EventDatabase:
                         )),
                         float(preference_by_id.get(camera["id"], {}).get("hot_zone_x2", 1.0)),
                         float(preference_by_id.get(camera["id"], {}).get("hot_zone_y2", 1.0)),
+                    )
+                    for camera in cameras
+                ],
+            )
+            connection.execute("DELETE FROM camera_capture_settings")
+            connection.executemany(
+                """
+                INSERT INTO camera_capture_settings(camera_id, settings_json)
+                VALUES (?, ?)
+                """,
+                [
+                    (
+                        camera["id"],
+                        json.dumps(camera_capture_settings[camera["id"]])
+                        if camera_capture_settings and camera["id"] in camera_capture_settings
+                        else existing_capture_settings.get(
+                            camera["id"], json.dumps(default_capture_settings())
+                        ),
                     )
                     for camera in cameras
                 ],
@@ -1579,16 +1689,19 @@ class EventDatabase:
             activity["other_bins"][index] = row["animals"]
         return activity
 
-    def remove_oldest_event(self) -> dict[str, Any] | None:
+    def remove_oldest_event(self, older_than: str | None = None) -> dict[str, Any] | None:
+        """Remove the oldest event (optionally only if detected before ``older_than``)."""
         with self.connect() as connection:
             row = connection.execute(
-                """
+                f"""
                 SELECT id, camera_id, camera_name, detected_at, duration, video_path,
                        thumbnail_path, persons, vehicles, animals
                 FROM events
+                {"WHERE detected_at < ?" if older_than else ""}
                 ORDER BY detected_at ASC, id ASC
                 LIMIT 1
-                """
+                """,
+                (older_than,) if older_than else (),
             ).fetchone()
             if row is None:
                 return None
@@ -1607,3 +1720,109 @@ class EventDatabase:
             )
             connection.execute("DELETE FROM events WHERE id = ?", (row["id"],))
             return dict(row)
+
+    def load_cleanup_settings(self) -> dict[str, Any]:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM app_settings WHERE key = 'disk_cleanup'"
+            ).fetchone()
+        stored = json.loads(row["value"]) if row else {}
+        return {**DEFAULT_CLEANUP_SETTINGS, **stored}
+
+    def save_cleanup_settings(self, settings: dict[str, Any]) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO app_settings(key, value) VALUES ('disk_cleanup', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (json.dumps(settings),),
+            )
+
+    _CLEANUP_RUN_COLUMNS = (
+        "started_at", "finished_at", "trigger", "status", "reason", "error",
+        "events_removed", "files_removed", "bytes_freed", "total_bytes",
+        "used_bytes_before", "used_bytes_after", "used_percent_before", "used_percent_after",
+        "threshold_percent", "target_percent", "max_age_days", "duration_seconds",
+        "snapshots_removed",
+    )
+
+    def record_cleanup_run(self, run: dict[str, Any]) -> int:
+        columns = self._CLEANUP_RUN_COLUMNS
+        with self.connect() as connection:
+            cursor = connection.execute(
+                f"INSERT INTO cleanup_runs ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                tuple(run.get(column, 0 if column == "snapshots_removed" else None) for column in columns),
+            )
+            # Keep the history bounded: the hourly job adds ~24 rows a day.
+            connection.execute(
+                """
+                DELETE FROM cleanup_runs WHERE id NOT IN (
+                    SELECT id FROM cleanup_runs ORDER BY id DESC LIMIT ?
+                )
+                """,
+                (CLEANUP_HISTORY_LIMIT,),
+            )
+            return int(cursor.lastrowid)
+
+    def list_cleanup_runs(self, limit: int = 20, removals_only: bool = False) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT id, {', '.join(self._CLEANUP_RUN_COLUMNS)}
+                FROM cleanup_runs
+                {"WHERE events_removed > 0" if removals_only else ""}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def load_snapshot_settings(self) -> dict[str, Any]:
+        from surveillance.snapshots import DEFAULT_SNAPSHOT_SETTINGS
+
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT value FROM app_settings WHERE key = 'timeline_snapshots'"
+            ).fetchone()
+        return {**DEFAULT_SNAPSHOT_SETTINGS, **(json.loads(row["value"]) if row else {})}
+
+    def save_snapshot_settings(self, settings: dict[str, Any]) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO app_settings(key, value) VALUES ('timeline_snapshots', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (json.dumps(settings),),
+            )
+
+    def events_in_range(self, camera_id: str, start: str, end: str) -> list[dict[str, Any]]:
+        """Retained recordings for a camera whose clip overlaps [start, end] (ISO UTC strings)."""
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, camera_id, camera_name, detected_at, clip_start, clip_end, duration,
+                       persons, vehicles, animals
+                FROM events
+                WHERE camera_id = ?
+                  -- Clips are at most a few minutes long; this window keeps the index useful.
+                  AND detected_at BETWEEN strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-1 hour')
+                                      AND strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+1 hour')
+                  AND julianday(clip_start) < julianday(?)
+                  AND julianday(clip_end) > julianday(?)
+                ORDER BY clip_start, id
+                """,
+                (camera_id, start, end, end, start),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def oldest_event_time(self) -> float | None:
+        """Epoch seconds of the oldest retained recording, or None."""
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT (julianday(MIN(detected_at)) - 2440587.5) * 86400 AS ts FROM events"
+            ).fetchone()
+        return row["ts"] if row and row["ts"] is not None else None
