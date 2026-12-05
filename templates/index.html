@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Watchtower · Camera surveillance</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='playback-timeline-v1') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='date-nav-v2') }}">
 </head>
 <body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
   <aside class="sidebar">
@@ -84,7 +84,35 @@
         <div><p class="eyebrow">EVENT ARCHIVE</p><h2>Recordings</h2><p class="muted">Motion events with detected people, vehicles, and animals.</p></div>
         <span class="retention-tag">RECENT EVENTS</span>
       </div>
-      <div id="date-list" class="date-list"></div>
+      <div id="date-navigator" class="date-navigator hidden">
+        <div class="date-nav-controls" role="group" aria-label="Choose a recording day">
+          <button type="button" id="date-older" class="date-step" aria-label="Previous day with recordings" title="Previous day with recordings (←)">‹</button>
+          <div class="date-picker">
+            <button type="button" id="date-picker-toggle" class="date-picker-toggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="date-calendar">
+              <span class="date-picker-icon" aria-hidden="true">▦</span>
+              <span><strong id="date-picker-label">Choose a day</strong><small id="date-picker-meta"></small></span>
+              <span class="date-picker-caret" aria-hidden="true">▾</span>
+            </button>
+            <div id="date-calendar" class="date-calendar hidden" role="dialog" aria-label="Recording calendar">
+              <div class="calendar-heading">
+                <button type="button" id="calendar-prev" class="calendar-month-step" aria-label="Previous month">‹</button>
+                <strong id="calendar-title"></strong>
+                <button type="button" id="calendar-next" class="calendar-month-step" aria-label="Next month">›</button>
+              </div>
+              <div id="calendar-weekdays" class="calendar-weekdays" aria-hidden="true"></div>
+              <div id="calendar-grid" class="calendar-grid"></div>
+              <div class="calendar-footer">
+                <span class="calendar-legend" aria-hidden="true">Fewer <i class="heat-1"></i><i class="heat-2"></i><i class="heat-3"></i><i class="heat-4"></i> More videos</span>
+                <button type="button" id="calendar-latest" class="calendar-latest">Latest day</button>
+              </div>
+            </div>
+          </div>
+          <button type="button" id="date-newer" class="date-step" aria-label="Next day with recordings" title="Next day with recordings (→)">›</button>
+        </div>
+        <p class="date-range-note muted" id="date-range-note"></p>
+      </div>
+      <p id="recent-days-label" class="section-label recent-days-label hidden">RECENT DAYS</p>
+      <div id="date-list" class="date-list" role="group" aria-label="Recent days with recordings"></div>
       <div id="empty-state" class="empty-state hidden"><span>◷</span><h3>No recordings yet</h3><p>Detected events will appear here as your cameras come online.</p></div>
       <section id="event-section" class="event-section hidden">
         <div class="event-header"><div><p id="selected-period" class="eyebrow">SELECTED DAY</p><h3 id="selected-date"></h3></div><span id="event-count" class="event-count"></span></div>
@@ -136,6 +164,6 @@
     <video id="event-video" controls playsinline></video>
     <div id="event-tags" class="event-tags"></div>
   </dialog>
-  <script src="{{ url_for('static', filename='app.js', v='playback-timeline-v1') }}" defer></script>
+  <script src="{{ url_for('static', filename='app.js', v='date-nav-v2') }}" defer></script>
 </body>
 </html>

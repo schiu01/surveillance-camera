@@ -651,25 +651,243 @@ liveToggle.addEventListener("click", () => {
   renderLiveView();
 });
 
+const RECENT_DAY_COUNT = 7;
+const dateNavigator = document.querySelector("#date-navigator");
+const recentDaysLabel = document.querySelector("#recent-days-label");
+const dateOlderButton = document.querySelector("#date-older");
+const dateNewerButton = document.querySelector("#date-newer");
+const datePickerToggle = document.querySelector("#date-picker-toggle");
+const datePickerLabel = document.querySelector("#date-picker-label");
+const datePickerMeta = document.querySelector("#date-picker-meta");
+const dateRangeNote = document.querySelector("#date-range-note");
+const dateCalendar = document.querySelector("#date-calendar");
+const calendarTitle = document.querySelector("#calendar-title");
+const calendarGrid = document.querySelector("#calendar-grid");
+const calendarPrev = document.querySelector("#calendar-prev");
+const calendarNext = document.querySelector("#calendar-next");
+let recordingDates = [];
+let recordingDateIndex = new Map();
+let activeRecordingDate = "";
+let calendarMonth = "";
+
+function dateFromKey(key) {
+  return new Date(`${key}T12:00:00`);
+}
+
+function formatDateKey(key, options) {
+  return dateFromKey(key).toLocaleDateString([], options);
+}
+
+function videoCountText(count) {
+  return `${count} ${count === 1 ? "video" : "videos"}`;
+}
+
+function dateKeyOf(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function monthKey(dateKey) {
+  return dateKey.slice(0, 7);
+}
+
+function shiftMonth(key, delta) {
+  const [year, month] = key.split("-").map(Number);
+  const shifted = new Date(year, month - 1 + delta, 1);
+  return `${shifted.getFullYear()}-${String(shifted.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function dateStatsMarkup(date) {
+  return `<span class="date-stats"><span title="Videos with people"><i class="person-key"></i>P ${date.persons || 0}</span><span title="Videos with vehicles"><i class="vehicle-key"></i>V ${date.vehicles || 0}</span><span title="Videos with animals (other)"><i class="animal-key"></i>O ${date.other || 0}</span></span>`;
+}
+
+function selectRecordingDate(dateKey, { focusCalendar = false } = {}) {
+  if (!recordingDateIndex.has(dateKey)) return;
+  activeRecordingDate = dateKey;
+  calendarMonth = monthKey(dateKey);
+  renderDateNavigator();
+  if (focusCalendar) {
+    calendarGrid.querySelector(`[data-date="${dateKey}"]`)?.focus();
+  } else {
+    closeCalendar();
+  }
+  loadEvents(dateKey, { rolling: false }).catch(error => {
+    document.querySelector("#system-status").textContent = error.message;
+  });
+}
+
+function stepRecordingDate(direction) {
+  // recordingDates is newest first: "older" moves to a higher index.
+  const index = recordingDateIndex.get(activeRecordingDate);
+  if (index === undefined) return;
+  const next = recordingDates[index + (direction === "older" ? 1 : -1)];
+  if (next) selectRecordingDate(next.date, { focusCalendar: !dateCalendar.classList.contains("hidden") });
+}
+
+function renderRecentDays() {
+  const recent = recordingDates.slice(0, RECENT_DAY_COUNT);
+  const cards = recent.map(date => {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = `date-card${date.date === activeRecordingDate ? " selected" : ""}`;
+    card.setAttribute("aria-pressed", String(date.date === activeRecordingDate));
+    card.innerHTML = `<span class="date-icon">▦</span><span class="date-main"><strong>${formatDateKey(date.date, { weekday: "short", month: "short", day: "numeric" })}</strong><small>${videoCountText(date.videos)}</small></span>${dateStatsMarkup(date)}`;
+    card.addEventListener("click", () => selectRecordingDate(date.date));
+    return card;
+  });
+  dateList.replaceChildren(...cards);
+}
+
+function renderCalendar() {
+  if (!calendarMonth) return;
+  const [year, month] = calendarMonth.split("-").map(Number);
+  calendarTitle.textContent = new Date(year, month - 1, 1).toLocaleDateString([], { month: "long", year: "numeric" });
+  const newestMonth = monthKey(recordingDates[0].date);
+  const oldestMonth = monthKey(recordingDates.at(-1).date);
+  calendarPrev.disabled = calendarMonth <= oldestMonth;
+  calendarNext.disabled = calendarMonth >= newestMonth;
+
+  const monthDates = recordingDates.filter(date => monthKey(date.date) === calendarMonth);
+  const busiest = Math.max(1, ...monthDates.map(date => date.videos));
+  const today = localDateKey();
+  const leadingBlanks = new Date(year, month - 1, 1).getDay();
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const cells = [];
+  for (let blank = 0; blank < leadingBlanks; blank += 1) {
+    cells.push(Object.assign(document.createElement("span"), { className: "calendar-blank" }));
+  }
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    const key = `${calendarMonth}-${String(day).padStart(2, "0")}`;
+    const index = recordingDateIndex.get(key);
+    const date = index === undefined ? null : recordingDates[index];
+    const cell = document.createElement("button");
+    cell.type = "button";
+    cell.dataset.date = key;
+    const classes = ["calendar-day"];
+    if (key === today) classes.push("today");
+    if (date) {
+      classes.push(`heat-${Math.max(1, Math.ceil((date.videos / busiest) * 4))}`);
+      if (key === activeRecordingDate) classes.push("selected");
+      cell.innerHTML = `<span>${day}</span><small>${date.videos}</small>`;
+      cell.title = `${formatDateKey(key, { weekday: "long", month: "long", day: "numeric" })}: ${videoCountText(date.videos)} · people ${date.persons || 0} · vehicles ${date.vehicles || 0} · other ${date.other || 0}`;
+      cell.setAttribute("aria-label", cell.title);
+      cell.setAttribute("aria-pressed", String(key === activeRecordingDate));
+      cell.tabIndex = key === activeRecordingDate || (!monthDates.some(item => item.date === activeRecordingDate) && date === monthDates[0]) ? 0 : -1;
+      cell.addEventListener("click", () => selectRecordingDate(key));
+    } else {
+      classes.push("empty");
+      cell.disabled = true;
+      cell.innerHTML = `<span>${day}</span>`;
+      cell.setAttribute("aria-label", `${formatDateKey(key, { month: "long", day: "numeric" })}: no recordings`);
+    }
+    cell.className = classes.join(" ");
+    cells.push(cell);
+  }
+  calendarGrid.replaceChildren(...cells);
+}
+
+function renderDateNavigator() {
+  const hasDates = recordingDates.length > 0;
+  dateNavigator.classList.toggle("hidden", !hasDates);
+  recentDaysLabel.classList.toggle("hidden", !hasDates);
+  if (!hasDates) {
+    dateList.replaceChildren();
+    return;
+  }
+  const index = recordingDateIndex.get(activeRecordingDate);
+  const active = index === undefined ? null : recordingDates[index];
+  datePickerLabel.textContent = active
+    ? formatDateKey(active.date, { weekday: "short", month: "short", day: "numeric", year: "numeric" })
+    : "Choose a day";
+  datePickerMeta.textContent = active ? videoCountText(active.videos) : "";
+  dateOlderButton.disabled = index === undefined || index >= recordingDates.length - 1;
+  dateNewerButton.disabled = index === undefined || index <= 0;
+  const oldest = recordingDates.at(-1).date;
+  const newest = recordingDates[0].date;
+  dateRangeNote.textContent = `${recordingDates.length} ${recordingDates.length === 1 ? "day" : "days"} with recordings · ${formatDateKey(oldest, { month: "short", day: "numeric", year: "numeric" })} – ${formatDateKey(newest, { month: "short", day: "numeric", year: "numeric" })}`;
+  renderRecentDays();
+  if (!dateCalendar.classList.contains("hidden")) renderCalendar();
+}
+
+function openCalendar() {
+  calendarMonth = monthKey(activeRecordingDate || recordingDates[0].date);
+  dateCalendar.classList.remove("hidden");
+  datePickerToggle.setAttribute("aria-expanded", "true");
+  renderCalendar();
+  (calendarGrid.querySelector(".calendar-day[tabindex='0']") || calendarGrid.querySelector(".calendar-day:not(.empty)"))?.focus();
+}
+
+function closeCalendar({ restoreFocus = false } = {}) {
+  if (dateCalendar.classList.contains("hidden")) return;
+  dateCalendar.classList.add("hidden");
+  datePickerToggle.setAttribute("aria-expanded", "false");
+  if (restoreFocus) datePickerToggle.focus();
+}
+
+document.querySelector("#calendar-weekdays").replaceChildren(...Array.from({ length: 7 }, (_, day) => {
+  // 2023-01-01 was a Sunday, matching the grid's Sunday-first columns.
+  const label = document.createElement("span");
+  label.textContent = new Date(2023, 0, 1 + day).toLocaleDateString([], { weekday: "narrow" });
+  return label;
+}));
+
+datePickerToggle.addEventListener("click", () => {
+  if (dateCalendar.classList.contains("hidden")) openCalendar();
+  else closeCalendar();
+});
+dateOlderButton.addEventListener("click", () => stepRecordingDate("older"));
+dateNewerButton.addEventListener("click", () => stepRecordingDate("newer"));
+calendarPrev.addEventListener("click", () => { calendarMonth = shiftMonth(calendarMonth, -1); renderCalendar(); });
+calendarNext.addEventListener("click", () => { calendarMonth = shiftMonth(calendarMonth, 1); renderCalendar(); });
+document.querySelector("#calendar-latest").addEventListener("click", () => {
+  if (recordingDates.length) selectRecordingDate(recordingDates[0].date);
+});
+calendarGrid.addEventListener("keydown", event => {
+  const offsets = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 };
+  const current = event.target.closest?.(".calendar-day");
+  if (!(event.key in offsets) || !current) return;
+  event.preventDefault();
+  // Move to the nearest day with recordings in the pressed direction.
+  const step = offsets[event.key];
+  const target = dateFromKey(current.dataset.date);
+  for (let attempt = 0; attempt < 62; attempt += 1) {
+    target.setDate(target.getDate() + step);
+    const key = dateKeyOf(target);
+    if (key < recordingDates.at(-1).date || key > recordingDates[0].date) return;
+    if (recordingDateIndex.has(key)) {
+      if (monthKey(key) !== calendarMonth) {
+        calendarMonth = monthKey(key);
+        renderCalendar();
+      }
+      calendarGrid.querySelectorAll(".calendar-day").forEach(day => { day.tabIndex = day.dataset.date === key ? 0 : -1; });
+      calendarGrid.querySelector(`[data-date="${key}"]`)?.focus();
+      return;
+    }
+  }
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !dateCalendar.classList.contains("hidden")) {
+    closeCalendar({ restoreFocus: true });
+    return;
+  }
+  // ← / → step between recording days when focus is on the date controls.
+  if (!dateNavigator.contains(event.target) || dateCalendar.contains(event.target)) return;
+  if (event.key === "ArrowLeft") { event.preventDefault(); stepRecordingDate("older"); }
+  if (event.key === "ArrowRight") { event.preventDefault(); stepRecordingDate("newer"); }
+});
+document.addEventListener("click", event => {
+  if (!dateCalendar.classList.contains("hidden") && !event.target.closest(".date-picker")) closeCalendar();
+});
+
 async function loadDates(preferredDate = selectedDate) {
   const response = await fetch(`${appBase}/api/dates`);
   if (!response.ok) throw new Error("Unable to load event dates.");
   const dates = await response.json();
-  dateList.replaceChildren();
+  recordingDates = dates;
+  recordingDateIndex = new Map(dates.map((date, index) => [date.date, index]));
   emptyState.classList.toggle("hidden", dates.length > 0);
-  const activeDate = dates.some(date => date.date === preferredDate)
-    ? preferredDate : dates[0]?.date;
-  dates.forEach((date, index) => {
-    const card = document.createElement("button");
-    card.className = `date-card${date.date === activeDate ? " selected" : ""}`;
-    card.innerHTML = `<span class="date-icon">▦</span><span class="date-main"><strong>${new Date(`${date.date}T12:00:00`).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })}</strong><small>${date.videos} ${date.videos === 1 ? "video" : "videos"}</small></span><span class="date-stats"><span title="Videos with people"><i class="person-key"></i>P ${date.persons || 0}</span><span title="Videos with vehicles"><i class="vehicle-key"></i>V ${date.vehicles || 0}</span><span title="Videos with animals (other)"><i class="animal-key"></i>O ${date.other || 0}</span></span>`;
-    card.addEventListener("click", () => {
-      document.querySelectorAll(".date-card").forEach(item => item.classList.remove("selected"));
-      card.classList.add("selected");
-      loadEvents(date.date, { rolling: false });
-    });
-    dateList.append(card);
-  });
+  const activeDate = recordingDateIndex.has(preferredDate) ? preferredDate : dates[0]?.date;
+  activeRecordingDate = activeDate || "";
+  renderDateNavigator();
   if (activeDate && activeDate !== selectedDate) {
     await loadEvents(activeDate, { rolling: !selectedDate });
   } else if (!activeDate && !selectedDate) {
@@ -687,6 +905,10 @@ async function loadEvents(
     if (rolling !== undefined) configureTimeline(date, rolling);
     else if (date !== selectedDate) configureTimeline(date, rollingTimeline);
     selectedDate = date;
+    if (date !== activeRecordingDate && (recordingDateIndex.has(date) || !recordingDates.length)) {
+      activeRecordingDate = date;
+      renderDateNavigator();
+    }
     loadedEvents = [];
     totalEvents = 0;
     eventGrid.replaceChildren();
@@ -975,20 +1197,6 @@ async function refreshMemoryUsage() {
   }
 }
 
-refresh();
-refreshMemoryUsage();
-window.setInterval(refreshMemoryUsage, 30000);
-window.setInterval(async () => {
-  try {
-    const previousCamera = cameraSelect.value;
-    await loadStitchLayouts();
-    await loadCameras(previousCamera);
-    await loadDates(selectedDate);
-    if (selectedDate) await loadEvents(selectedDate, { refresh: true });
-  } catch (error) {
-    document.querySelector("#system-status").textContent = error.message;
-  }
-}, 30000);
 async function refreshHealthSummary() {
   const chip = document.querySelector("#health-chip");
   const notice = document.querySelector("#cpu-detection-notice");
@@ -1013,5 +1221,19 @@ async function refreshHealthSummary() {
   }
 }
 
+refresh();
+refreshMemoryUsage();
 refreshHealthSummary();
+window.setInterval(refreshMemoryUsage, 30000);
 window.setInterval(refreshHealthSummary, 30000);
+window.setInterval(async () => {
+  try {
+    const previousCamera = cameraSelect.value;
+    await loadStitchLayouts();
+    await loadCameras(previousCamera);
+    await loadDates(selectedDate);
+    if (selectedDate) await loadEvents(selectedDate, { refresh: true });
+  } catch (error) {
+    document.querySelector("#system-status").textContent = error.message;
+  }
+}, 30000);
