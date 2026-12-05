@@ -1,0 +1,15 @@
+// Keep unattended-upgrades away from the NVIDIA driver stack.
+//
+// Upgrading the driver userspace without rebooting leaves the old kernel module
+// loaded ("Driver/library version mismatch"), which breaks NVENC video encoding
+// and CUDA until the next reboot. Upgrade these packages manually, then reboot:
+//   sudo apt upgrade && sudo reboot
+//
+// Install: sudo install -m 644 deploy/apt/51unattended-upgrades-nvidia /etc/apt/apt.conf.d/
+// Entries are regular expressions matched from the start of the package name.
+Unattended-Upgrade::Package-Blacklist {
+    "nvidia-";
+    "libnvidia-";
+    "xserver-xorg-video-nvidia-";
+    "linux-firmware-nvidia-";
+};

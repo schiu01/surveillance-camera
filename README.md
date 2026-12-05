@@ -288,6 +288,15 @@ sudo install -o root -g root -m 0440 deploy/sudoers/surveillance-camera /etc/sud
 sudo visudo -cf /etc/sudoers.d/surveillance-camera
 ```
 
+On hosts that encode with NVIDIA NVENC, stop unattended-upgrades from updating
+the NVIDIA driver. A driver upgrade without a reboot leaves the old kernel
+module loaded, which breaks NVENC until the machine restarts. Upgrade these
+packages by hand and reboot right after:
+
+```sh
+sudo install -o root -g root -m 0644 deploy/apt/51unattended-upgrades-nvidia /etc/apt/apt.conf.d/51unattended-upgrades-nvidia
+```
+
 The service unit stops Gunicorn workers in the service cgroup and limits
 graceful shutdown to five seconds; Gunicorn gives active streaming requests two
 seconds before closing them. This prevents live MJPEG viewers from holding a
