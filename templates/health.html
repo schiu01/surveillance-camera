@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Watchtower · Health</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='health-v1') }}">
+</head>
+<body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
+  <aside class="sidebar">
+    <a class="brand" href="{{ url_for('web.index') }}">
+      <span class="brand-mark">W</span>
+      <span><strong>Watchtower</strong><small>CAMERA SECURITY</small></span>
+    </a>
+    <div class="sidebar-section">
+      <p class="section-label">MONITORING</p>
+      <a class="nav-link" href="{{ url_for('web.index') }}"><span class="nav-icon">◫</span> Overview</a>
+      <a class="nav-link" href="{{ url_for('web.playback') }}"><span class="nav-icon">▶</span> Playback</a>
+      <a class="nav-link" href="{{ url_for('web.analytics') }}"><span class="nav-icon">▥</span> Analytics</a>
+      <a class="nav-link" href="{{ url_for('web.configuration') }}"><span class="nav-icon">⚙</span> Configuration</a>
+      <a class="nav-link active" href="{{ url_for('web.health') }}"><span class="nav-icon">♥</span> Health</a>
+    </div>
+    <div class="sidebar-bottom">
+      <div class="retention-note"><span class="status-dot"></span><span>Storage-aware recording cleanup</span></div>
+      <form method="post" action="{{ url_for('web.logout') }}"><button class="nav-link logout-button" type="submit"><span class="nav-icon">↪</span> Sign out</button></form>
+    </div>
+  </aside>
+
+  <main class="main-content health-page">
+    <header class="topbar">
+      <div><p class="eyebrow">SYSTEM</p><h1>Application health</h1></div>
+      <div class="topbar-right">
+        <span id="health-checked-at" class="muted">Checking…</span>
+        <button type="button" id="health-refresh" class="timeline-refresh">Refresh</button>
+      </div>
+    </header>
+
+    <section id="health-overall" class="health-overall panel" aria-live="polite">
+      <span id="health-overall-badge" class="health-badge">…</span>
+      <div>
+        <h2 id="health-overall-title">Checking application health…</h2>
+        <p id="health-overall-summary" class="muted">Refreshes automatically every 15 seconds.</p>
+      </div>
+    </section>
+
+    <div id="health-checks" class="health-grid"></div>
+  </main>
+  <script src="{{ url_for('static', filename='health.js', v='health-v1') }}" defer></script>
+</body>
+</html>

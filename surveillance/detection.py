@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,10 +56,40 @@ class ObjectDetector:
         self.model = YOLO(model_path)
         self.confidence = confidence
         self.inference_lock = threading.Lock()
+        # Why inference runs on the CPU, when it does; None while a GPU is used.
+        self.cpu_reason: str | None = None
+        self.gpu_name: str | None = None
+        self.inference_count = 0
+        self.last_inference_at: float | None = None
+        self.average_inference_ms: float | None = None
         self.device = self._select_device()
+        LOGGER.info(
+            "Object detection device=%s%s",
+            self.device,
+            f" gpu={self.gpu_name}" if self.gpu_name else f" reason={self.cpu_reason}",
+        )
+
+    @property
+    def using_gpu(self) -> bool:
+        return self.device.startswith("cuda")
+
+    def status(self) -> dict[str, Any]:
+        """A snapshot of which device runs detection, and why, for health reporting."""
+        return {
+            "device": self.device,
+            "using_gpu": self.using_gpu,
+            "gpu_name": self.gpu_name if self.using_gpu else None,
+            "cpu_reason": None if self.using_gpu else self.cpu_reason,
+            "inference_count": self.inference_count,
+            "last_inference_at": self.last_inference_at,
+            "average_inference_ms": (
+                round(self.average_inference_ms, 1) if self.average_inference_ms is not None else None
+            ),
+        }
 
     def detect(self, frame: np.ndarray) -> list[Detection]:
         with self.inference_lock:
+            started = time.perf_counter()
             try:
                 results: Any = self.model.predict(
                     frame,
@@ -77,10 +108,18 @@ class ObjectDetector:
                     error,
                 )
                 self.device = "cpu"
+                self.cpu_reason = f"CUDA inference failed at runtime, so detection fell back to the CPU: {error}"
                 results = self.model.predict(
                     frame, device=self.device, conf=self.confidence, imgsz=640,
                     half=False, verbose=False,
                 )
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            self.inference_count += 1
+            self.last_inference_at = time.time()
+            self.average_inference_ms = (
+                elapsed_ms if self.average_inference_ms is None
+                else self.average_inference_ms * 0.9 + elapsed_ms * 0.1
+            )
         detections = []
         for result in results:
             names = result.names
@@ -101,9 +140,18 @@ class ObjectDetector:
                 )
         return detections
 
-    @staticmethod
-    def _select_device() -> str:
+    def _select_device(self) -> str:
         if not torch.cuda.is_available():
+            if torch.version.cuda is None:
+                self.cpu_reason = "This PyTorch build has no CUDA support."
+            elif torch.cuda.device_count() == 0:
+                self.cpu_reason = (
+                    "PyTorch cannot reach an NVIDIA GPU. The driver may be missing, or a "
+                    "driver upgrade may need a reboot (check GPU driver status)."
+                )
+            else:
+                self.cpu_reason = "CUDA is not available to PyTorch."
+            LOGGER.warning("Object detection is using the CPU: %s", self.cpu_reason)
             return "cpu"
         device_index = torch.cuda.current_device()
         capability = torch.cuda.get_device_capability(device_index)
@@ -117,7 +165,12 @@ class ObjectDetector:
                 capability[1],
                 ", ".join(architectures),
             )
+            self.cpu_reason = (
+                f"GPU {torch.cuda.get_device_name(device_index)} (sm_{capability[0]}{capability[1]}) "
+                "is not supported by this PyTorch build."
+            )
             return "cpu"
+        self.gpu_name = torch.cuda.get_device_name(device_index)
         return f"cuda:{device_index}"
 
     @staticmethod

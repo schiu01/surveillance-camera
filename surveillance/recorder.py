@@ -83,6 +83,13 @@ class EventRecorder:
         self._video_encoders = tuple(video_encoder)
         if not self._video_encoders:
             raise ValueError("At least one video encoder is required.")
+        # Outcome of the most recent clips, for health reporting.
+        self.clips_saved = 0
+        self.clips_failed = 0
+        self.last_saved_at: float | None = None
+        self.last_failure_at: float | None = None
+        self.last_failure: str | None = None
+        self.last_encoder_used: VideoEncoder | None = None
         self.writer: cv2.VideoWriter | None = None
         self.video_temp_path: Path | None = None
         self.detected_at = ""
@@ -244,8 +251,16 @@ class EventRecorder:
                 "classes": clip.counts,
             }
             self.database.add_event(event)
-        except Exception:
+            self.clips_saved += 1
+            self.last_saved_at = time.time()
+        except Exception as error:
             LOGGER.exception("Unable to persist event for camera %s.", clip.camera.id)
+            self.clips_failed += 1
+            self.last_failure_at = time.time()
+            self.last_failure = (
+                f"FFmpeg exited with status {error.returncode}"
+                if isinstance(error, subprocess.CalledProcessError) else str(error) or type(error).__name__
+            )
             video_path.unlink(missing_ok=True)
             thumbnail_path.unlink(missing_ok=True)
             staged_video.unlink(missing_ok=True)
@@ -253,6 +268,17 @@ class EventRecorder:
         finally:
             clip.video_temp_path.unlink(missing_ok=True)
             wav_path.unlink(missing_ok=True)
+
+    def health(self) -> dict[str, object]:
+        encoder = self.last_encoder_used
+        return {
+            "clips_saved": self.clips_saved,
+            "clips_failed": self.clips_failed,
+            "last_saved_at": self.last_saved_at,
+            "last_failure_at": self.last_failure_at,
+            "last_failure": self.last_failure,
+            "last_encoder": f"{encoder.codec} ({encoder.ffmpeg_path})" if encoder else None,
+        }
 
     @property
     def video_encoders(self) -> tuple[VideoEncoder, ...]:
@@ -278,6 +304,7 @@ class EventRecorder:
                 )
             try:
                 self._encode_with(encoder, source, destination, audio_path)
+                self.last_encoder_used = encoder
                 return
             except subprocess.CalledProcessError as error:
                 last_error = error

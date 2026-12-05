@@ -1826,3 +1826,12 @@ class EventDatabase:
                 "SELECT (julianday(MIN(detected_at)) - 2440587.5) * 86400 AS ts FROM events"
             ).fetchone()
         return row["ts"] if row and row["ts"] is not None else None
+
+    def latest_event_times(self) -> dict[str, float]:
+        """Epoch seconds of each camera's most recent saved recording."""
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT camera_id, (julianday(MAX(detected_at)) - 2440587.5) * 86400 AS ts "
+                "FROM events GROUP BY camera_id"
+            ).fetchall()
+        return {row["camera_id"]: row["ts"] for row in rows if row["ts"] is not None}

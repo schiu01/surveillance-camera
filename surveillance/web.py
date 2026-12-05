@@ -33,6 +33,7 @@ from surveillance.stitching import (
     CustomLayout, CustomLayoutStitcher, FrameStitcher, StitchSource,
     validate_custom_layout, validate_custom_layouts,
 )
+from surveillance.health import collect_health, detection_status
 from surveillance.time_utils import server_timezone_name
 
 LOGGER = logging.getLogger(__name__)
@@ -56,6 +57,10 @@ def _database():
 
 def _service():
     return current_app.extensions["surveillance_service"]
+
+
+def _service_or_none():
+    return current_app.extensions.get("surveillance_service")
 
 
 def _signal_live_streams() -> None:
@@ -193,7 +198,21 @@ def logout():
 
 @web.get("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", detection=detection_status(_service_or_none()))
+
+
+@web.get("/health")
+def health():
+    return render_template("health.html")
+
+
+@web.get("/api/health")
+def health_data():
+    report = collect_health(_settings(), _database(), _service_or_none())
+    report["detection"] = detection_status(_service_or_none())
+    response = jsonify(report)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @web.get("/playback")

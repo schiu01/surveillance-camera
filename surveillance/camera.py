@@ -285,6 +285,8 @@ class CameraService:
         self.notifications: EmailNotificationService | None = None
         self.snapshots: SnapshotArchiver | None = None
         self.started = False
+        self.started_at = time.time()
+        self.video_encoders: tuple[VideoEncoder, ...] = ()
         if not settings.cameras:
             LOGGER.warning("No cameras configured; add a camera from the configuration page.")
             self.detector = None
@@ -295,6 +297,7 @@ class CameraService:
             raise RuntimeError(f"FFmpeg executable not found: {settings.ffmpeg_path}")
         os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
         video_encoder = resolve_h264_encoders(settings.ffmpeg_path)
+        self.video_encoders = video_encoder
         self.detector = ObjectDetector(settings.model_path, settings.yolo_confidence)
         self.finalizer = ClipFinalizer()
         notifications = EmailNotificationService(database)

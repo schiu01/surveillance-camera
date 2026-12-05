@@ -102,6 +102,43 @@ class WebRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(self.client.get("/surveillance-camera/api/cameras").json[0]["id"], "front")
 
+    def login(self):
+        with self.client.session_transaction() as session:
+            session["authenticated"] = True
+            session["csrf_token"] = "test-csrf"
+
+    def test_health_api_requires_login(self):
+        self.assertEqual(self.client.get("/surveillance-camera/api/health").status_code, 401)
+
+    def test_health_page_and_api_report_checks(self):
+        self.login()
+        self.assertEqual(self.client.get("/surveillance-camera/health").status_code, 200)
+        with patch("surveillance.health._probe_gpu", return_value={"installed": False, "available": False, "error": "x"}):
+            response = self.client.get("/surveillance-camera/api/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(response.json["status"], {"ok", "warning", "error"})
+        keys = {check["key"] for check in response.json["checks"]}
+        self.assertTrue({"detection", "gpu", "encoding", "cameras", "storage", "process"} <= keys)
+
+    def test_overview_shows_cpu_notice_only_when_detection_is_on_cpu(self):
+        self.login()
+        service = self.app.extensions["surveillance_service"]
+        service.detector = Mock()
+        service.detector.status.return_value = {
+            "device": "cpu", "using_gpu": False, "gpu_name": None,
+            "cpu_reason": "PyTorch cannot reach an NVIDIA GPU.",
+            "inference_count": 0, "last_inference_at": None, "average_inference_ms": None,
+        }
+        page = self.client.get("/surveillance-camera/").get_data(as_text=True)
+        self.assertIn('class="health-notice warning"', page)
+        self.assertIn("PyTorch cannot reach an NVIDIA GPU.", page)
+
+        service.detector.status.return_value = dict(
+            service.detector.status.return_value, device="cuda:0", using_gpu=True, cpu_reason=None,
+        )
+        page = self.client.get("/surveillance-camera/").get_data(as_text=True)
+        self.assertIn('class="health-notice warning hidden"', page)
+
     def test_configuration_api_hides_password_and_saves_runtime_values(self):
         with self.client.session_transaction() as session:
             session["authenticated"] = True

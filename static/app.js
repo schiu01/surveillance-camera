@@ -989,3 +989,29 @@ window.setInterval(async () => {
     document.querySelector("#system-status").textContent = error.message;
   }
 }, 30000);
+async function refreshHealthSummary() {
+  const chip = document.querySelector("#health-chip");
+  const notice = document.querySelector("#cpu-detection-notice");
+  try {
+    const response = await fetch(`${appBase}/api/health`, { cache: "no-store" });
+    if (!response.ok) throw new Error("Health unavailable");
+    const report = await response.json();
+    const labels = { ok: "OK", warning: "Warning", error: "Problem" };
+    chip.textContent = `Health: ${labels[report.status] || report.status}`;
+    chip.className = `health-chip status-${report.status}`;
+    const problems = report.checks.filter((check) => check.status === "error" || check.status === "warning");
+    chip.title = problems.length ? problems.map((check) => `${check.title}: ${check.summary}`).join("\n") : "All health checks passed.";
+    const detection = report.detection;
+    const onCpu = Boolean(detection && !detection.using_gpu);
+    notice.classList.toggle("hidden", !onCpu);
+    if (onCpu && detection.cpu_reason) {
+      document.querySelector("#cpu-detection-reason").textContent = detection.cpu_reason;
+    }
+  } catch {
+    chip.textContent = "Health: unavailable";
+    chip.className = "health-chip status-warning";
+  }
+}
+
+refreshHealthSummary();
+window.setInterval(refreshHealthSummary, 30000);

@@ -91,6 +91,33 @@ class ObjectDetectorTests(unittest.TestCase):
         self.assertFalse(model.calls[1]["half"])
         self.assertEqual(detector.device, "cpu")
 
+    def test_status_reports_gpu_name_when_using_cuda(self):
+        detector = self.make_detector(FakeModel(), cuda_available=True, archs=["sm_75"])
+        status = detector.status()
+        self.assertTrue(status["using_gpu"])
+        self.assertEqual(status["gpu_name"], "Test GPU")
+        self.assertIsNone(status["cpu_reason"])
+
+    def test_status_explains_cpu_when_cuda_is_unavailable(self):
+        with patch("surveillance.detection.torch.cuda.device_count", return_value=0), \
+                patch("surveillance.detection.torch.version.cuda", "12.1"):
+            detector = self.make_detector(FakeModel(), cuda_available=False)
+        status = detector.status()
+        self.assertFalse(status["using_gpu"])
+        self.assertIn("reboot", status["cpu_reason"])
+
+    def test_status_explains_runtime_cpu_fallback_and_counts_inferences(self):
+        model = FakeModel(
+            torch.AcceleratorError("CUDA error: no kernel image is available for execution on the device")
+        )
+        detector = self.make_detector(model, cuda_available=True, archs=["sm_75"])
+        detector.detect(np.zeros((32, 32, 3), dtype=np.uint8))
+        status = detector.status()
+        self.assertFalse(status["using_gpu"])
+        self.assertIn("fell back to the CPU", status["cpu_reason"])
+        self.assertEqual(status["inference_count"], 1)
+        self.assertIsNotNone(status["average_inference_ms"])
+
     def test_propagates_unrelated_inference_errors(self):
         model = FakeModel(RuntimeError("model weights are invalid"))
         detector = self.make_detector(model, cuda_available=True, archs=["sm_75"])
