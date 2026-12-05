@@ -1,10 +1,12 @@
 import logging
 import math
 import os
+import shutil
 import subprocess
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +26,15 @@ MAX_POST_DETECTION_SECONDS = 10.0
 # NVIDIA's H.264 encoder rejects frames wider or taller than this, so larger clips are
 # scaled down to fit (aspect ratio kept). Detection still runs at full resolution.
 NVENC_H264_MAX_DIMENSION = 4096
+H264_ENCODER_PREFERENCE = ("libx264", "h264_nvenc")
+
+
+@dataclass(frozen=True)
+class VideoEncoder:
+    """An H.264 encoder together with the FFmpeg binary that provides it."""
+
+    ffmpeg_path: str
+    codec: str
 
 
 def utc_iso(timestamp: float) -> str:
@@ -60,14 +71,18 @@ class EventRecorder:
         database: EventDatabase,
         executor: ThreadPoolExecutor,
         audio: AudioCapture | None,
-        video_encoder: str,
+        video_encoder: "str | VideoEncoder | Sequence[VideoEncoder]",
     ):
         self.camera = camera
         self.settings = settings
         self.database = database
         self.executor = executor
         self.audio = audio
-        self.video_encoder = video_encoder
+        if isinstance(video_encoder, (str, VideoEncoder)):
+            video_encoder = (video_encoder,)
+        self._video_encoders = tuple(video_encoder)
+        if not self._video_encoders:
+            raise ValueError("At least one video encoder is required.")
         self.writer: cv2.VideoWriter | None = None
         self.video_temp_path: Path | None = None
         self.detected_at = ""
@@ -239,14 +254,46 @@ class EventRecorder:
             clip.video_temp_path.unlink(missing_ok=True)
             wav_path.unlink(missing_ok=True)
 
+    @property
+    def video_encoders(self) -> tuple[VideoEncoder, ...]:
+        return tuple(
+            VideoEncoder(self.settings.ffmpeg_path, encoder) if isinstance(encoder, str) else encoder
+            for encoder in self._video_encoders
+        )
+
     def _encode(self, source: Path, destination: Path, audio_path: Path | None) -> None:
+        """Encode with the preferred encoder, falling back to the next one on failure.
+
+        A hardware encoder can stop working while the service runs (for example after
+        an NVIDIA driver upgrade that has not been followed by a reboot), so every
+        working encoder found at startup stays available as a fallback.
+        """
+        last_error: subprocess.CalledProcessError | None = None
+        for index, encoder in enumerate(self.video_encoders):
+            if index:
+                destination.unlink(missing_ok=True)
+                LOGGER.warning(
+                    "Retrying encode of %s with fallback encoder %s (%s).",
+                    destination.name, encoder.codec, encoder.ffmpeg_path,
+                )
+            try:
+                self._encode_with(encoder, source, destination, audio_path)
+                return
+            except subprocess.CalledProcessError as error:
+                last_error = error
+        assert last_error is not None
+        raise last_error
+
+    def _encode_with(
+        self, encoder: VideoEncoder, source: Path, destination: Path, audio_path: Path | None
+    ) -> None:
         command = [
-            self.settings.ffmpeg_path, "-nostdin", "-loglevel", "error", "-y",
+            encoder.ffmpeg_path, "-nostdin", "-loglevel", "error", "-y",
             "-i", str(source),
         ]
         if audio_path is not None:
             command.extend(["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0"])
-        if self.video_encoder == "h264_nvenc":
+        if encoder.codec == "h264_nvenc":
             limit = NVENC_H264_MAX_DIMENSION
             command.extend([
                 "-vf",
@@ -254,10 +301,10 @@ class EventRecorder:
                 ":force_original_aspect_ratio=decrease:force_divisible_by=2",
             ])
         command.extend([
-            "-c:v", self.video_encoder,
+            "-c:v", encoder.codec,
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         ])
-        if self.video_encoder == "libx264":
+        if encoder.codec == "libx264":
             command.extend(["-preset", "veryfast", "-crf", "20"])
         else:
             command.extend(["-preset", "p4", "-cq", "20", "-b:v", "0"])
@@ -270,32 +317,81 @@ class EventRecorder:
             )
         except subprocess.CalledProcessError as error:
             detail = (error.stderr or b"").decode("utf-8", "replace").strip()[-800:]
-            LOGGER.error("FFmpeg encode failed for %s: %s", destination.name, detail or "no error output")
+            LOGGER.error(
+                "FFmpeg encode failed for %s with %s: %s",
+                destination.name, encoder.codec, detail or "no error output",
+            )
             raise
 
 
-def resolve_h264_encoder(ffmpeg_path: str) -> str:
-    candidates = ("libx264", "h264_nvenc")
-    available = subprocess.run(
-        [ffmpeg_path, "-hide_banner", "-encoders"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    for encoder in candidates:
-        if encoder not in available:
+def _ffmpeg_binaries(ffmpeg_path: str) -> list[str]:
+    """The configured FFmpeg first, then any other FFmpeg on PATH as a fallback source."""
+    binaries: list[str] = []
+    seen: set[str] = set()
+    candidates = [shutil.which(ffmpeg_path) or ffmpeg_path]
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if directory:
+            candidates.append(os.path.join(directory, "ffmpeg"))
+    for candidate in candidates:
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
-        probe = subprocess.run(
-            [
-                ffmpeg_path, "-nostdin", "-loglevel", "error", "-f", "lavfi",
-                "-i", "color=c=black:s=64x64:d=0.1", "-frames:v", "1",
-                "-c:v", encoder, "-f", "null", "-",
-            ],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if probe.returncode == 0:
-            return encoder
-    raise RuntimeError(
-        "FFmpeg needs a working libx264 or h264_nvenc encoder for browser-compatible recordings."
+        key = os.path.realpath(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        binaries.append(candidate)
+    return binaries
+
+
+def _encoder_works(ffmpeg_path: str, codec: str) -> bool:
+    probe = subprocess.run(
+        [
+            ffmpeg_path, "-nostdin", "-loglevel", "error", "-f", "lavfi",
+            "-i", "color=c=black:s=64x64:d=0.1", "-frames:v", "1",
+            "-c:v", codec, "-f", "null", "-",
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    return probe.returncode == 0
+
+
+def resolve_h264_encoders(ffmpeg_path: str) -> tuple[VideoEncoder, ...]:
+    """Every working H.264 encoder, in order of preference.
+
+    The configured FFmpeg binary is preferred; other FFmpeg binaries on PATH are
+    only used as fallbacks so a broken hardware encoder does not stop recording.
+    """
+    encoders: list[VideoEncoder] = []
+    for binary in _ffmpeg_binaries(ffmpeg_path):
+        try:
+            available = subprocess.run(
+                [binary, "-hide_banner", "-encoders"],
+                check=True, capture_output=True, text=True,
+            ).stdout
+        except (OSError, subprocess.CalledProcessError):
+            LOGGER.warning("Unable to list encoders for FFmpeg at %s.", binary)
+            continue
+        for codec in H264_ENCODER_PREFERENCE:
+            if codec not in available:
+                continue
+            if _encoder_works(binary, codec):
+                encoders.append(VideoEncoder(binary, codec))
+            else:
+                LOGGER.warning("H.264 encoder %s from %s failed its startup probe.", codec, binary)
+    if not encoders:
+        raise RuntimeError(
+            "FFmpeg needs a working libx264 or h264_nvenc encoder for browser-compatible recordings."
+        )
+    LOGGER.info(
+        "Video encoders in order of preference: %s",
+        ", ".join(f"{encoder.codec} ({encoder.ffmpeg_path})" for encoder in encoders),
+    )
+    return tuple(encoders)
+
+
+def resolve_h264_encoder(ffmpeg_path: str) -> str:
+    """Backward-compatible helper returning the preferred encoder's codec name."""
+    return resolve_h264_encoders(ffmpeg_path)[0].codec
 
 
 class ClipFinalizer:

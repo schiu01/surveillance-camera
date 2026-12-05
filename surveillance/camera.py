@@ -15,7 +15,7 @@ from surveillance.database import EventDatabase
 from surveillance.detection import Detection, MotionDetector, ObjectDetector, annotate
 from surveillance.notifications import EmailNotificationService
 from surveillance.recorder import (
-    ClipFinalizer, EventRecorder, FrameSample, resolve_h264_encoder,
+    ClipFinalizer, EventRecorder, FrameSample, VideoEncoder, resolve_h264_encoders,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -30,7 +30,7 @@ class CameraWorker:
         database: EventDatabase,
         detector: ObjectDetector,
         finalizer: ClipFinalizer,
-        video_encoder: str,
+        video_encoder: "str | tuple[VideoEncoder, ...]",
         notifications: EmailNotificationService,
         snapshots: SnapshotArchiver | None = None,
     ):
@@ -294,7 +294,7 @@ class CameraService:
         if shutil.which(settings.ffmpeg_path) is None:
             raise RuntimeError(f"FFmpeg executable not found: {settings.ffmpeg_path}")
         os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
-        video_encoder = resolve_h264_encoder(settings.ffmpeg_path)
+        video_encoder = resolve_h264_encoders(settings.ffmpeg_path)
         self.detector = ObjectDetector(settings.model_path, settings.yolo_confidence)
         self.finalizer = ClipFinalizer()
         notifications = EmailNotificationService(database)

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from surveillance.config import CameraConfig
 from surveillance.detection import Detection
-from surveillance.recorder import EventRecorder, FrameSample
+from surveillance.recorder import EventRecorder, FrameSample, VideoEncoder
 
 
 class FakeWriter:
@@ -182,6 +182,43 @@ class EncodeCommandTests(unittest.TestCase):
                 self.assertRaises(subprocess.CalledProcessError):
             recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
         self.assertIn("No capable devices found", logs.output[0])
+
+    def test_falls_back_to_next_encoder_when_hardware_encoder_fails(self):
+        import subprocess
+
+        encoders = (
+            VideoEncoder("/usr/local/bin/ffmpeg", "h264_nvenc"),
+            VideoEncoder("/usr/bin/ffmpeg", "libx264"),
+        )
+        recorder = EventRecorder(
+            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
+            SimpleNamespace(capture_fps=8, event_absence_seconds=3, event_max_seconds=25, ffmpeg_path="ffmpeg"),
+            object(), FakeExecutor(), None, encoders,
+        )
+        failure = subprocess.CalledProcessError(171, ["ffmpeg"], stderr=b"Driver/library version mismatch")
+        with patch("surveillance.recorder.subprocess.run", side_effect=[failure, None]) as run, \
+                self.assertLogs("surveillance.recorder", level="WARNING"):
+            recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
+        fallback = run.call_args_list[1].args[0]
+        self.assertEqual(fallback[0], "/usr/bin/ffmpeg")
+        self.assertEqual(fallback[fallback.index("-c:v") + 1], "libx264")
+        self.assertNotIn("-vf", fallback)
+
+    def test_raises_when_every_encoder_fails(self):
+        import subprocess
+
+        encoders = (VideoEncoder("a", "h264_nvenc"), VideoEncoder("b", "libx264"))
+        recorder = EventRecorder(
+            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
+            SimpleNamespace(capture_fps=8, event_absence_seconds=3, event_max_seconds=25, ffmpeg_path="ffmpeg"),
+            object(), FakeExecutor(), None, encoders,
+        )
+        failure = subprocess.CalledProcessError(1, ["ffmpeg"], stderr=b"boom")
+        with patch("surveillance.recorder.subprocess.run", side_effect=failure) as run, \
+                self.assertLogs("surveillance.recorder", level="ERROR"), \
+                self.assertRaises(subprocess.CalledProcessError):
+            recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
+        self.assertEqual(run.call_count, 2)
 
 
 if __name__ == "__main__":
