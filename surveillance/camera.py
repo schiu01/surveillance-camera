@@ -17,7 +17,8 @@ from surveillance.detection import (
     Detection, MotionDetector, ObjectDetector, annotate, scale_detections,
 )
 from surveillance.frame_source import (
-    FFmpegFrameSource, FrameSourceError, cuda_decoding_available,
+    FFmpegFrameSource, FramePair, FrameSourceError, GstFrameSource, cuda_decoding_available,
+    nvdec_available,
 )
 from surveillance.notifications import EmailNotificationService
 from surveillance.recorder import ClipFinalizer, EventRecorder, FrameSample
@@ -26,9 +27,48 @@ from surveillance.stationary import StationaryVehicles
 
 LOGGER = logging.getLogger(__name__)
 SCHEDULE_CHECK_SECONDS = 15
-# After GPU decoding fails to produce a frame while CPU decoding works, keep using the CPU
-# for this long before trying the GPU again (for example after an NVIDIA driver upgrade).
-CUDA_RETRY_SECONDS = 600
+# After hardware decoding fails to produce a frame while CPU decoding works, keep using the
+# CPU for this long before trying the hardware again (for example after a driver upgrade).
+HARDWARE_RETRY_SECONDS = 600
+# The live picture (JPEG with detection boxes) is only made while someone asked for it
+# within this many seconds: encoding 4K frames costs far more than anything else per frame.
+LIVE_VIEW_IDLE_SECONDS = 5.0
+# How long a request for the live picture waits for the first one after an idle spell.
+FRESH_FRAME_WAIT_SECONDS = 2.0
+
+
+def choose_hardware_decoder(ffmpeg_path: str) -> str | None:
+    """The hardware decoder to try first: ``nvdec`` (Jetson), ``cuda`` (FFmpeg), or None.
+
+    ``CAMERA_HW_DECODE=cpu`` keeps decoding on the CPU even when hardware is available.
+    """
+    if os.getenv("CAMERA_HW_DECODE", "auto").strip().lower() == "cpu":
+        return None
+    if nvdec_available():
+        return "nvdec"
+    if cuda_decoding_available(ffmpeg_path):
+        return "cuda"
+    return None
+
+
+class _CorrectedFrame:
+    """A frame pair's full-resolution picture with rotation/straightening applied, made on first use."""
+
+    def __init__(self, pair: FramePair, transformer: FrameTransformer, settings: CameraCaptureSettings):
+        self.pair = pair
+        self.transformer = transformer
+        self.settings = settings
+        self._frame = None
+        width, height = pair.full_size
+        self.size = (height, width) if settings.rotation in (90, 270) else (width, height)
+
+    def get(self):
+        if self._frame is None:
+            frame = self.pair.full()
+            if self.settings.transforms_image:
+                frame = self.transformer.apply(frame, self.settings)
+            self._frame = frame
+        return self._frame
 
 
 class CameraWorker:
@@ -63,12 +103,8 @@ class CameraWorker:
         )
         self.transformer = FrameTransformer(use_gpu=True)
         self.analysis_transformer = FrameTransformer()
-        # CAMERA_HW_DECODE=cpu keeps decoding on the CPU even when a GPU is available.
-        self.cuda_decoding = (
-            os.getenv("CAMERA_HW_DECODE", "auto").strip().lower() != "cpu"
-            and cuda_decoding_available(settings.ffmpeg_path)
-        )
-        self._cuda_failed_at: float | None = None
+        self.hardware_decoder = choose_hardware_decoder(settings.ffmpeg_path)
+        self._hardware_failed_at: float | None = None
         self._source: FFmpegFrameSource | None = None
         self._source_lock = threading.Lock()
         self.recording_active = True
@@ -89,9 +125,12 @@ class CameraWorker:
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"camera-{camera.id}")
         self.frame_lock = threading.Lock()
+        self.frame_ready = threading.Condition(self.frame_lock)
+        # Made only while someone is watching (see LIVE_VIEW_IDLE_SECONDS); None otherwise.
         self.latest_jpeg: bytes | None = None
         # The most recent frame before rotation/straightening, for orientation previews.
         self.latest_raw_frame = None
+        self._viewer_seen = float("-inf")
         self.status_lock = threading.Lock()
         self.status = {"state": "starting", "last_error": None, "last_frame": None, "decoder": None}
 
@@ -115,13 +154,26 @@ class CameraWorker:
         self.segments.stop()
 
     def get_frame(self) -> bytes | None:
-        with self.frame_lock:
-            return self.latest_jpeg
+        """The live picture as JPEG; asking for it keeps it being made for a few seconds."""
+        return self._wait_for_frame("latest_jpeg")
 
     def get_raw_frame(self):
         """Return the latest captured frame as it came from the camera (not rotated)."""
-        with self.frame_lock:
-            return self.latest_raw_frame
+        return self._wait_for_frame("latest_raw_frame")
+
+    def viewing(self, now: float | None = None) -> bool:
+        """Whether someone asked for the live picture recently."""
+        return (time.monotonic() if now is None else now) - self._viewer_seen < LIVE_VIEW_IDLE_SECONDS
+
+    def _wait_for_frame(self, attribute: str):
+        self._viewer_seen = time.monotonic()
+        with self.frame_ready:
+            if getattr(self, attribute) is None and self.get_status().get("state") == "connected":
+                # The capture loop starts making pictures again at its next frame.
+                self.frame_ready.wait_for(
+                    lambda: getattr(self, attribute) is not None, FRESH_FRAME_WAIT_SECONDS,
+                )
+            return getattr(self, attribute)
 
     def get_status(self) -> dict[str, str | None]:
         with self.status_lock:
@@ -155,20 +207,30 @@ class CameraWorker:
         with self.status_lock:
             self.status.update(state=state, last_error=error)
 
-    def _choose_cuda(self, now: float) -> bool:
-        if not self.cuda_decoding:
+    def _choose_hardware(self, now: float) -> bool:
+        if not self.hardware_decoder:
             return False
-        return self._cuda_failed_at is None or now - self._cuda_failed_at >= CUDA_RETRY_SECONDS
+        return (
+            self._hardware_failed_at is None
+            or now - self._hardware_failed_at >= HARDWARE_RETRY_SECONDS
+        )
 
-    def _open_source(self) -> tuple[FFmpegFrameSource, tuple] | None:
-        """Start FFmpeg and return it with its first frame pair, or None to try again."""
-        use_cuda = self._choose_cuda(time.monotonic())
+    def _new_source(self, use_hardware: bool):
+        url, fps = self.camera.rtsp_url, self.settings.capture_fps
+        if use_hardware and self.hardware_decoder == "nvdec":
+            return GstFrameSource(url, fps)
+        return FFmpegFrameSource(
+            self.settings.ffmpeg_path, url, fps, use_hardware and self.hardware_decoder == "cuda",
+        )
+
+    def _open_source(self) -> tuple[FFmpegFrameSource | GstFrameSource, FramePair] | None:
+        """Start a decoder and return it with its first frame pair, or None to try again."""
+        use_hardware = self._choose_hardware(time.monotonic())
         LOGGER.info(
-            "Opening RTSP capture camera_id=%s decoder=%s", self.camera.id, "cuda" if use_cuda else "cpu",
+            "Opening RTSP capture camera_id=%s decoder=%s",
+            self.camera.id, self.hardware_decoder if use_hardware else "cpu",
         )
-        source = FFmpegFrameSource(
-            self.settings.ffmpeg_path, self.camera.rtsp_url, self.settings.capture_fps, use_cuda,
-        )
+        source = self._new_source(use_hardware)
         with self._source_lock:
             if self.stop_event.is_set():
                 return None
@@ -182,32 +244,46 @@ class CameraWorker:
         else:
             message = source.last_error()
         if first is not None:
-            if use_cuda:
-                self._cuda_failed_at = None
+            if use_hardware:
+                self._hardware_failed_at = None
             return source, first
         source.close()
         if self.stop_event.is_set():
             return None
-        if use_cuda:
-            # Retry on the CPU straight away; if that works too, the GPU is the problem.
+        if use_hardware:
+            # Retry on the CPU straight away; if that works too, the hardware is the problem.
             LOGGER.warning(
-                "GPU decoding produced no frames camera_id=%s; retrying with CPU decoding: %s",
-                self.camera.id, message,
+                "Hardware decoding (%s) produced no frames camera_id=%s; retrying with CPU decoding: %s",
+                self.hardware_decoder, self.camera.id, message,
             )
-            self._cuda_failed_at = time.monotonic()
+            self._hardware_failed_at = time.monotonic()
         else:
-            if self.cuda_decoding:
-                # Neither decoder got a frame: the camera, not the GPU, is unreachable.
-                self._cuda_failed_at = None
+            if self.hardware_decoder:
+                # Neither decoder got a frame: the camera, not the hardware, is unreachable.
+                self._hardware_failed_at = None
             LOGGER.warning("Unable to open RTSP capture camera_id=%s; retrying: %s", self.camera.id, message)
             self._set_status("disconnected", f"Unable to open the RTSP stream. {message}".strip())
             self.stop_event.wait(3)
         return None
 
+    def _encode_jpeg(self, image) -> bytes | None:
+        jpeg_bytes = gpu_frames.encode_jpeg(image, 75)
+        if jpeg_bytes is None:
+            encoded, jpeg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            jpeg_bytes = jpeg.tobytes() if encoded else None
+        return jpeg_bytes
+
     def _run(self) -> None:
-        # FFmpeg already delivers frames at the capture rate; this only drops bursts of
+        # The decoder already delivers frames at the capture rate; this only drops bursts of
         # frames that arrive together (for example, buffered frames after a reconnect).
-        min_gap = 0.5 / self.settings.capture_fps
+        #
+        # Each step below converts or transforms a frame only when something needs it: the
+        # analysis frame while motion detection is on, the full frame for the live picture,
+        # a due snapshot, or an alert or clip thumbnail. A camera nobody watches, with motion
+        # detection off, costs little more than reading its frames from the decoder.
+        # Hardware decoding hands over frames picked from the camera's own rate (for example
+        # every second frame of 15 fps), so normal gaps can be well under 1/fps.
+        min_gap = 0.35 / self.settings.capture_fps
         while not self.stop_event.is_set():
             opened = self._open_source()
             if opened is None:
@@ -244,8 +320,7 @@ class CameraWorker:
                         )
                         self._set_status("reconnecting", error)
                         break
-                    frame, analysis_frame = frames
-                    frames = None
+                    pair, frames = frames, None
                     now = time.monotonic()
                     if now - last_sample < min_gap:
                         continue
@@ -269,30 +344,35 @@ class CameraWorker:
                             last_detections, last_active_detections, last_moving_detections = [], [], []
                         applied_transform = transform
                         self.recorder.rotation = settings.rotation
-                    with self.frame_lock:
-                        self.latest_raw_frame = frame
-                    if settings.transforms_image:
-                        frame = self.transformer.apply(frame, settings)
-                        analysis_frame = self.analysis_transformer.apply(analysis_frame, settings)
-                    # Motion and object detection run on the smaller analysis frame; boxes are
-                    # mapped back onto the full-resolution frame.
-                    scale_x = frame.shape[1] / analysis_frame.shape[1]
-                    scale_y = frame.shape[0] / analysis_frame.shape[0]
-                    if self.snapshots is not None:
+                    full = _CorrectedFrame(pair, self.transformer, settings)
+                    full_width, full_height = full.size
+                    viewing = self.viewing(now)
+                    with self.frame_ready:
+                        self.latest_raw_frame = pair.full() if viewing else None
+                        if not viewing:
+                            self.latest_jpeg = None  # never serve a stale picture later
+                    if self.snapshots is not None and self.snapshots.is_due(self.camera.id, captured_wall_time):
                         # The corrected frame, before detection boxes are drawn on it.
-                        self.snapshots.maybe_capture(self.camera.id, frame, captured_wall_time)
+                        self.snapshots.maybe_capture(self.camera.id, full.get(), captured_wall_time)
                     self._refresh_schedule(now)
                     if not self.recording_active and self.recorder.active:
                         self.recorder.finish(now)
                         buffer.clear()
                     if self.motion_active:
+                        # Motion and object detection run on the smaller analysis frame;
+                        # boxes are mapped back onto the full-resolution frame.
+                        analysis_frame = pair.analysis()
+                        if settings.transforms_image:
+                            analysis_frame = self.analysis_transformer.apply(analysis_frame, settings)
                         motion = self.motion.has_motion(analysis_frame)
                     else:
                         motion = False
                         last_detections, last_active_detections, last_moving_detections = [], [], []
                     if self.motion_active and (motion or self.recorder.active) and now - last_inference >= self.settings.inference_interval:
                         last_detections = scale_detections(
-                            self.detector.detect(analysis_frame), scale_x, scale_y,
+                            self.detector.detect(analysis_frame),
+                            full_width / analysis_frame.shape[1],
+                            full_height / analysis_frame.shape[0],
                         )
                         last_inference = now
                         last_active_detections = self.stationary.filter(last_detections, now)
@@ -300,9 +380,9 @@ class CameraWorker:
                             self.camera.id,
                             self.camera.name,
                             last_active_detections,
-                            frame.shape[1],
-                            frame.shape[0],
-                            frame,
+                            full_width,
+                            full_height,
+                            full.get,  # made only if an alert needs a thumbnail
                             time.strftime(
                                 "%Y-%m-%dT%H:%M:%SZ",
                                 time.gmtime(captured_wall_time),
@@ -329,15 +409,15 @@ class CameraWorker:
                         detection for detection in active_detections
                         if self.record_animal or detection.category != "animal"
                     ]
-                    annotated = annotate(frame, detections) if detections else frame
-                    jpeg_bytes = gpu_frames.encode_jpeg(annotated, 75)
-                    if jpeg_bytes is None:
-                        encoded, jpeg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 75])
-                        if not encoded:
-                            continue
-                        jpeg_bytes = jpeg.tobytes()
-                    with self.frame_lock:
-                        self.latest_jpeg = jpeg_bytes
+                    jpeg_bytes = None
+                    if viewing:
+                        jpeg_bytes = self._encode_jpeg(
+                            annotate(full.get(), detections) if detections else full.get()
+                        )
+                        if jpeg_bytes is not None:
+                            with self.frame_ready:
+                                self.latest_jpeg = jpeg_bytes
+                                self.frame_ready.notify_all()
                     with self.status_lock:
                         self.status["last_frame"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(captured_wall_time))
                     sample = FrameSample(
@@ -355,6 +435,11 @@ class CameraWorker:
                         while buffer and now - buffer[0].monotonic_time > 3:
                             buffer.popleft()
                         if moving_recording_detections and self.recording_active:
+                            if sample.jpeg is None:
+                                # The clip's thumbnail: this frame with its detection boxes.
+                                sample.jpeg = self._encode_jpeg(
+                                    annotate(full.get(), detections) if detections else full.get()
+                                ) or b""
                             self.recorder.start(
                                 list(buffer), moving_recording_detections
                             )

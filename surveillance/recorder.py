@@ -29,7 +29,9 @@ def wall_time(monotonic_time: float) -> float:
 @dataclass
 class FrameSample:
     monotonic_time: float
-    jpeg: bytes
+    # The live picture, if one was made for this frame; the frame that starts a clip always
+    # gets one, for the clip's thumbnail.
+    jpeg: bytes | None
     captured_at: str
 
 

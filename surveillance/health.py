@@ -272,7 +272,7 @@ def check_cameras(service: Any, database: Any) -> dict[str, Any]:
             parts.append(f"last frame {int(frame_age)}s ago")
         decoder = worker_status.get("decoder")
         if decoder and state == "connected":
-            parts.append("GPU decoding" if decoder == "cuda" else "CPU decoding")
+            parts.append({"nvdec": "hardware decoding (NVDEC)", "cuda": "GPU decoding"}.get(decoder, "CPU decoding"))
         if camera.get("last_error") and state != "connected":
             parts.append(camera["last_error"])
         if camera.get("recording_active") is False:

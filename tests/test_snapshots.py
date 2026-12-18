@@ -99,6 +99,17 @@ class SnapshotArchiverTests(unittest.TestCase):
         image = cv2.imread(str(saved[0][1]))
         self.assertEqual(image.shape, (360, 640, 3))
 
+    def test_is_due_matches_maybe_capture_without_side_effects(self):
+        archiver = SnapshotArchiver(self.storage, {"interval_seconds": 15})
+        self.assertTrue(archiver.is_due("front", BASE + 1))
+        self.assertTrue(archiver.is_due("front", BASE + 1))  # asking does not use the slot
+        archiver.maybe_capture("front", self.frame, BASE + 1)
+        self.assertFalse(archiver.is_due("front", BASE + 14))
+        self.assertTrue(archiver.is_due("front", BASE + 15))
+        archiver.update_settings({"enabled": False})
+        self.assertFalse(archiver.is_due("front", BASE + 30))
+        archiver.shutdown()
+
     def test_disabled_and_updated_settings(self):
         archiver = SnapshotArchiver(self.storage, {"enabled": False})
         self.assertFalse(archiver.maybe_capture("front", self.frame, time.time()))

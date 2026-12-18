@@ -326,27 +326,40 @@ Application logs are also written to the configured storage directory.
 
 ## Video decoding
 
-Each camera's stream is decoded by its own FFmpeg process. FFmpeg drops frames down
-to the capture rate before they reach Python, and sends two copies of each kept
-frame: one at full resolution (live view, recordings, snapshots), and one at most
+Each camera's stream is decoded by its own decoder process, which drops frames down
+to the capture rate before they reach Python and sends two copies of each kept
+frame: one at full resolution (live view, snapshots, thumbnails), and one at most
 1280 px wide for motion and object detection. Detection boxes are scaled back to
-full resolution.
+full resolution. Recordings do not use these frames: they are copied straight from
+the camera's stream.
 
 `CAMERA_HW_DECODE` in `.env` chooses where decoding happens:
 
-- `auto` (default): decode, drop frames, and scale on an NVIDIA GPU (NVDEC and
-  `scale_cuda`) when FFmpeg supports CUDA. Otherwise decode on the CPU. If GPU
-  decoding produces no frames but CPU decoding works, for example after a driver
-  upgrade without a reboot, the camera uses the CPU for 10 minutes and then tries
-  the GPU again.
-- `cpu`: always decode on the CPU.
+- `auto` (default): the best hardware decoder available, else the CPU.
+  - On a Jetson, the hardware video decoder (NVDEC) through GStreamer
+    (`surveillance/gst_decode.py`, run with the system `python3`, which needs the
+    `python3-gi` and NVIDIA GStreamer packages that JetPack installs). FFmpeg cannot
+    use NVDEC on a Jetson.
+  - On other NVIDIA GPUs, FFmpeg's CUDA decoders (NVDEC and `scale_cuda`).
 
-GPU decoding uses much less CPU, but it keeps the GPU out of its idle power
-state. On a GTX 1070 with two 4K/11 MP H.265 cameras, GPU decoding saved about
-0.55 CPU core but raised GPU power from about 11 W to about 37 W, so `cpu` used
-less power overall. Prefer `auto` when CPU time is the constraint, and `cpu` when
-power use is. The Health page shows which decoder each camera is using. Restart
-the application after changing the setting.
+  If hardware decoding produces no frames but CPU decoding works, the camera uses the
+  CPU for 10 minutes and then tries the hardware again.
+- `cpu`: always decode on the CPU with FFmpeg.
+
+The application also avoids per-frame work nobody needs. Frames stay in YUV until
+something asks for them: the small frame only while motion detection is on, the
+full frame only for the live view, a due snapshot, or an alert or clip thumbnail.
+The live picture (a JPEG of every frame, with detection boxes) is made only while a
+browser has asked for it in the last 5 seconds.
+
+On a Jetson Orin Nano with a 4512x2512 H.265 and a 4K H.264 camera, these changes
+took the whole board from about 12.2 W to about 6.8 W, and average CPU load from 56%
+to 22%, while nobody was watching the live view.
+
+On a desktop GTX 1070 with two 4K/11 MP H.265 cameras, by contrast, GPU decoding
+saved about 0.55 CPU core but raised GPU power from about 11 W to about 37 W, so
+`cpu` used less power overall there. The Health page shows which decoder each
+camera is using. Restart the application after changing the setting.
 
 ## Recording and audio behavior
 

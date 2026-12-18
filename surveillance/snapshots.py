@@ -212,13 +212,20 @@ class SnapshotArchiver:
     def update_settings(self, settings: dict[str, Any]) -> None:
         self.settings = {**DEFAULT_SNAPSHOT_SETTINGS, **settings}
 
+    def _slot(self, wall_time: float) -> float:
+        # Align to the interval grid so every camera snaps at the same wall-clock moments.
+        interval = self.settings["interval_seconds"]
+        return math.floor(wall_time / interval) * interval
+
+    def is_due(self, camera_id: str, wall_time: float) -> bool:
+        """Whether :meth:`maybe_capture` would take a snapshot now; lets callers skip making a frame."""
+        return bool(self.settings["enabled"]) and self._last.get(camera_id) != self._slot(wall_time)
+
     def maybe_capture(self, camera_id: str, frame: np.ndarray, wall_time: float) -> bool:
         settings = self.settings
         if not settings["enabled"]:
             return False
-        interval = settings["interval_seconds"]
-        # Align to the interval grid so every camera snaps at the same wall-clock moments.
-        slot = math.floor(wall_time / interval) * interval
+        slot = self._slot(wall_time)
         if self._last.get(camera_id) == slot:
             return False
         with self._lock:

@@ -9,7 +9,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.message import EmailMessage
-from typing import Any
+from typing import Any, Callable
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -305,7 +305,9 @@ class EmailNotificationService:
         detections: list[Detection],
         frame_width: int,
         frame_height: int,
-        frame: np.ndarray | None = None,
+        # The frame for a WhatsApp thumbnail, or a function that makes it (only called
+        # when an alert is actually sent, since full-resolution frames are costly).
+        frame: np.ndarray | Callable[[], np.ndarray] | None = None,
         detected_at: str | None = None,
     ) -> list[Detection]:
         preferences = self.camera_preferences.get(camera_id)
@@ -387,7 +389,9 @@ class EmailNotificationService:
                         )
                     else:
                         try:
-                            whatsapp_thumbnail = _encode_whatsapp_thumbnail(frame)
+                            whatsapp_thumbnail = _encode_whatsapp_thumbnail(
+                                frame() if callable(frame) else frame
+                            )
                         except (cv2.error, RuntimeError, ValueError):
                             LOGGER.exception(
                                 "Unable to create WhatsApp thumbnail for camera %s.",

@@ -8,10 +8,10 @@ import cv2
 import numpy as np
 
 from surveillance import camera as camera_module
-from surveillance.camera import CUDA_RETRY_SECONDS, CameraWorker
+from surveillance.camera import HARDWARE_RETRY_SECONDS, CameraWorker
 from surveillance.detection import Detection, scale_detections
 from surveillance.frame_source import (
-    FFmpegFrameSource, FrameSourceError, _Y4MReader, build_command,
+    FFmpegFrameSource, FramePair, FrameSourceError, _Y4MReader, build_command, yuv_to_bgr,
 )
 
 
@@ -24,17 +24,35 @@ def _y4m(frames: list[np.ndarray]) -> bytes:
 
 
 class Y4MReaderTests(unittest.TestCase):
-    def test_reads_frames_as_bgr_until_end_of_stream(self):
+    def test_reads_yuv_frames_until_end_of_stream(self):
         red = np.zeros((48, 64, 3), np.uint8)
         red[:, :] = (0, 0, 255)
         reader = _Y4MReader(io.BytesIO(_y4m([red, red])))
 
         self.assertEqual((reader.width, reader.height), (64, 48))
         for _ in range(2):
-            frame = reader.read()
-            self.assertEqual(frame.shape, (48, 64, 3))
-            np.testing.assert_allclose(frame[24, 32], (0, 0, 255), atol=6)
+            yuv = reader.read()
+            self.assertEqual(yuv.shape, (72, 64))
+            np.testing.assert_allclose(yuv_to_bgr(yuv)[24, 32], (0, 0, 255), atol=6)
         self.assertIsNone(reader.read())
+
+    def test_previous_frame_survives_reading_the_next(self):
+        black, white = np.zeros((16, 16, 3), np.uint8), np.full((16, 16, 3), 255, np.uint8)
+        reader = _Y4MReader(io.BytesIO(_y4m([black, white])))
+        first = reader.read()
+        reader.read()
+        self.assertLess(int(yuv_to_bgr(first).max()), 10)
+
+    def test_frame_pair_converts_only_on_request_and_once(self):
+        frame = np.zeros((32, 48, 3), np.uint8)
+        yuv = _Y4MReader(io.BytesIO(_y4m([frame]))).read()
+        pair = FramePair(yuv, yuv)
+        self.assertEqual(pair.full_size, (48, 32))
+        with mock.patch("surveillance.frame_source.yuv_to_bgr", wraps=yuv_to_bgr) as convert:
+            self.assertIs(pair.analysis(), pair.analysis())
+            self.assertEqual(convert.call_count, 1)
+            pair.full()
+            self.assertEqual(convert.call_count, 2)
 
     def test_truncated_frame_is_end_of_stream(self):
         frame = np.zeros((16, 16, 3), np.uint8)
@@ -106,8 +124,8 @@ class DecoderFallbackTests(unittest.TestCase):
         worker = CameraWorker.__new__(CameraWorker)
         worker.camera = SimpleNamespace(id="front", rtsp_url="rtsp://cam")
         worker.settings = SimpleNamespace(ffmpeg_path="ffmpeg", capture_fps=8)
-        worker.cuda_decoding = True
-        worker._cuda_failed_at = None
+        worker.hardware_decoder = "nvdec"
+        worker._hardware_failed_at = None
         worker._source = None
         worker._source_lock = threading.Lock()
         worker.stop_event = threading.Event()
@@ -118,11 +136,11 @@ class DecoderFallbackTests(unittest.TestCase):
     def _open(self, worker, gpu_works: bool, cpu_works: bool):
         created = []
 
-        def factory(ffmpeg_path, url, fps, use_cuda):
-            created.append(FakeSource(gpu_works if use_cuda else cpu_works, use_cuda))
+        def factory(use_hardware):
+            created.append(FakeSource(gpu_works if use_hardware else cpu_works, use_hardware))
             return created[-1]
 
-        with mock.patch.object(camera_module, "FFmpegFrameSource", side_effect=factory), \
+        with mock.patch.object(worker, "_new_source", side_effect=factory), \
                 mock.patch.object(worker.stop_event, "wait"):
             result = worker._open_source()
         return result, created
@@ -141,16 +159,16 @@ class DecoderFallbackTests(unittest.TestCase):
         result, created = self._open(worker, gpu_works=False, cpu_works=True)
         self.assertFalse(result[0].use_cuda)
 
-        worker._cuda_failed_at -= CUDA_RETRY_SECONDS
+        worker._hardware_failed_at -= HARDWARE_RETRY_SECONDS
         result, created = self._open(worker, gpu_works=True, cpu_works=True)
         self.assertTrue(result[0].use_cuda)
-        self.assertIsNone(worker._cuda_failed_at)
+        self.assertIsNone(worker._hardware_failed_at)
 
     def test_unreachable_camera_does_not_blame_the_gpu(self):
         worker = self._worker()
         self._open(worker, gpu_works=False, cpu_works=False)  # GPU attempt
         self._open(worker, gpu_works=False, cpu_works=False)  # CPU attempt
-        self.assertIsNone(worker._cuda_failed_at)
+        self.assertIsNone(worker._hardware_failed_at)
         self.assertEqual(worker.status["state"], "disconnected")
 
 
