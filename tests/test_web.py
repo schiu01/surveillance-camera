@@ -118,7 +118,7 @@ class WebRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(response.json["status"], {"ok", "warning", "error"})
         keys = {check["key"] for check in response.json["checks"]}
-        self.assertTrue({"detection", "gpu", "encoding", "cameras", "storage", "process"} <= keys)
+        self.assertTrue({"detection", "gpu", "recording", "cameras", "storage", "process"} <= keys)
 
     def test_overview_shows_cpu_notice_only_when_detection_is_on_cpu(self):
         self.login()

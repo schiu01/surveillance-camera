@@ -7,19 +7,27 @@ from collections import deque
 
 import cv2
 
-from surveillance.audio import AudioCapture
+from surveillance import gpu_frames
+from surveillance.annotation import ClipAnnotator, output_width_from_env
 from surveillance.capture_policy import CameraCaptureSettings, FrameTransformer
 from surveillance.snapshots import SnapshotArchiver
 from surveillance.config import CameraConfig, Settings
 from surveillance.database import EventDatabase
-from surveillance.detection import Detection, MotionDetector, ObjectDetector, annotate
-from surveillance.notifications import EmailNotificationService
-from surveillance.recorder import (
-    ClipFinalizer, EventRecorder, FrameSample, VideoEncoder, resolve_h264_encoders,
+from surveillance.detection import (
+    Detection, MotionDetector, ObjectDetector, annotate, scale_detections,
 )
+from surveillance.frame_source import (
+    FFmpegFrameSource, FrameSourceError, cuda_decoding_available,
+)
+from surveillance.notifications import EmailNotificationService
+from surveillance.recorder import ClipFinalizer, EventRecorder, FrameSample
+from surveillance.segments import SegmentBuffer
 
 LOGGER = logging.getLogger(__name__)
 SCHEDULE_CHECK_SECONDS = 15
+# After GPU decoding fails to produce a frame while CPU decoding works, keep using the CPU
+# for this long before trying the GPU again (for example after an NVIDIA driver upgrade).
+CUDA_RETRY_SECONDS = 600
 
 
 class CameraWorker:
@@ -30,9 +38,9 @@ class CameraWorker:
         database: EventDatabase,
         detector: ObjectDetector,
         finalizer: ClipFinalizer,
-        video_encoder: "str | tuple[VideoEncoder, ...]",
         notifications: EmailNotificationService,
         snapshots: SnapshotArchiver | None = None,
+        annotator: ClipAnnotator | None = None,
     ):
         self.camera = camera
         self.snapshots = snapshots
@@ -52,14 +60,28 @@ class CameraWorker:
         self.capture_settings = CameraCaptureSettings.from_dict(
             database.load_configuration().get("camera_capture_settings", {}).get(camera.id)
         )
-        self.transformer = FrameTransformer()
+        self.transformer = FrameTransformer(use_gpu=True)
+        self.analysis_transformer = FrameTransformer()
+        # CAMERA_HW_DECODE=cpu keeps decoding on the CPU even when a GPU is available.
+        self.cuda_decoding = (
+            os.getenv("CAMERA_HW_DECODE", "auto").strip().lower() != "cpu"
+            and cuda_decoding_available(settings.ffmpeg_path)
+        )
+        self._cuda_failed_at: float | None = None
+        self._source: FFmpegFrameSource | None = None
+        self._source_lock = threading.Lock()
         self.recording_active = True
         self.motion_active = True
         self._schedule_checked = 0.0
         self.motion = MotionDetector(settings.motion_threshold)
-        self.audio = AudioCapture(camera.rtsp_url, settings.ffmpeg_path) if settings.audio_enabled else None
+        # Recordings are cut from a stream-copied buffer of the camera's own video.
+        self.segments = SegmentBuffer(
+            camera.id, camera.rtsp_url, settings.ffmpeg_path,
+            settings.storage_dir / ".tmp" / "segments" / camera.id, settings.audio_enabled,
+        )
         self.recorder = EventRecorder(
-            camera, settings, database, finalizer.executor, self.audio, video_encoder
+            camera, settings, database, finalizer.executor, self.segments,
+            annotator.notify if annotator is not None and annotator.enabled else None,
         )
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True, name=f"camera-{camera.id}")
@@ -68,22 +90,26 @@ class CameraWorker:
         # The most recent frame before rotation/straightening, for orientation previews.
         self.latest_raw_frame = None
         self.status_lock = threading.Lock()
-        self.status = {"state": "starting", "last_error": None, "last_frame": None}
+        self.status = {"state": "starting", "last_error": None, "last_frame": None, "decoder": None}
 
     def start(self) -> None:
         LOGGER.info("Starting camera worker camera_id=%s", self.camera.id)
-        if self.audio:
-            self.audio.start()
+        # Apply the schedule first so the video buffer does not connect when it is off.
+        self._refresh_schedule(time.monotonic())
+        self.segments.start()
         self.thread.start()
 
     def stop(self) -> None:
         LOGGER.info("Stopping camera worker camera_id=%s", self.camera.id)
         self.stop_event.set()
+        with self._source_lock:
+            source = self._source
+        if source is not None:
+            source.close()  # unblocks a capture thread waiting on the stream
         if self.thread.is_alive():
             self.thread.join(timeout=5)
         self.recorder.abort()
-        if self.audio:
-            self.audio.stop()
+        self.segments.stop()
 
     def get_frame(self) -> bytes | None:
         with self.frame_lock:
@@ -119,30 +145,78 @@ class CameraWorker:
             )
         self.recording_active = recording_active
         self.motion_active = motion_active
+        # Clips need both, so the stream copy (an extra RTSP session) only runs then.
+        self.segments.set_enabled(recording_active and motion_active)
 
     def _set_status(self, state: str, error: str | None = None) -> None:
         with self.status_lock:
             self.status.update(state=state, last_error=error)
 
+    def _choose_cuda(self, now: float) -> bool:
+        if not self.cuda_decoding:
+            return False
+        return self._cuda_failed_at is None or now - self._cuda_failed_at >= CUDA_RETRY_SECONDS
+
+    def _open_source(self) -> tuple[FFmpegFrameSource, tuple] | None:
+        """Start FFmpeg and return it with its first frame pair, or None to try again."""
+        use_cuda = self._choose_cuda(time.monotonic())
+        LOGGER.info(
+            "Opening RTSP capture camera_id=%s decoder=%s", self.camera.id, "cuda" if use_cuda else "cpu",
+        )
+        source = FFmpegFrameSource(
+            self.settings.ffmpeg_path, self.camera.rtsp_url, self.settings.capture_fps, use_cuda,
+        )
+        with self._source_lock:
+            if self.stop_event.is_set():
+                return None
+            self._source = source
+        try:
+            source.open()
+            first = source.read()
+        except (OSError, ValueError, FrameSourceError) as error:
+            message = str(error)
+            first = None
+        else:
+            message = source.last_error()
+        if first is not None:
+            if use_cuda:
+                self._cuda_failed_at = None
+            return source, first
+        source.close()
+        if self.stop_event.is_set():
+            return None
+        if use_cuda:
+            # Retry on the CPU straight away; if that works too, the GPU is the problem.
+            LOGGER.warning(
+                "GPU decoding produced no frames camera_id=%s; retrying with CPU decoding: %s",
+                self.camera.id, message,
+            )
+            self._cuda_failed_at = time.monotonic()
+        else:
+            if self.cuda_decoding:
+                # Neither decoder got a frame: the camera, not the GPU, is unreachable.
+                self._cuda_failed_at = None
+            LOGGER.warning("Unable to open RTSP capture camera_id=%s; retrying: %s", self.camera.id, message)
+            self._set_status("disconnected", f"Unable to open the RTSP stream. {message}".strip())
+            self.stop_event.wait(3)
+        return None
+
     def _run(self) -> None:
-        interval = 1.0 / self.settings.capture_fps
+        # FFmpeg already delivers frames at the capture rate; this only drops bursts of
+        # frames that arrive together (for example, buffered frames after a reconnect).
+        min_gap = 0.5 / self.settings.capture_fps
         while not self.stop_event.is_set():
-            LOGGER.info("Opening RTSP capture camera_id=%s", self.camera.id)
-            capture = cv2.VideoCapture(self.camera.rtsp_url, cv2.CAP_FFMPEG)
-            capture.set(cv2.CAP_PROP_BUFFERSIZE, 2)
-            if not capture.isOpened():
-                capture.release()
-                LOGGER.warning("Unable to open RTSP capture camera_id=%s; retrying", self.camera.id)
-                self._set_status("disconnected", "Unable to open the RTSP stream.")
-                self.stop_event.wait(3)
+            opened = self._open_source()
+            if opened is None:
                 continue
+            source, frames = opened
             self._set_status("connected")
+            with self.status_lock:
+                self.status["decoder"] = source.decoder
+            width, height = source.resolution
             LOGGER.info(
-                "RTSP capture connected camera_id=%s resolution=%sx%s source_fps=%.2f",
-                self.camera.id,
-                int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-                capture.get(cv2.CAP_PROP_FPS),
+                "RTSP capture connected camera_id=%s resolution=%sx%s decoder=%s capture_fps=%.2f",
+                self.camera.id, width, height, source.decoder, self.settings.capture_fps,
             )
             last_inference = 0.0
             last_detections: list[Detection] = []
@@ -154,13 +228,21 @@ class CameraWorker:
             applied_transform = None
             try:
                 while not self.stop_event.is_set():
-                    ok, frame = capture.read()
-                    if not ok or frame is None:
-                        LOGGER.warning("RTSP capture stopped returning frames camera_id=%s", self.camera.id)
-                        self._set_status("reconnecting", "RTSP stream stopped returning frames.")
+                    if frames is None:
+                        frames = source.read()
+                    if frames is None:
+                        if self.stop_event.is_set():
+                            break
+                        error = source.last_error()
+                        LOGGER.warning(
+                            "RTSP capture stopped returning frames camera_id=%s: %s", self.camera.id, error,
+                        )
+                        self._set_status("reconnecting", error)
                         break
+                    frame, analysis_frame = frames
+                    frames = None
                     now = time.monotonic()
-                    if now - last_sample < interval:
+                    if now - last_sample < min_gap:
                         continue
                     last_sample = now
                     sampled_frames += 1
@@ -180,10 +262,16 @@ class CameraWorker:
                             self.motion = MotionDetector(self.settings.motion_threshold)
                             last_detections, last_moving_detections = [], []
                         applied_transform = transform
+                        self.recorder.rotation = settings.rotation
                     with self.frame_lock:
                         self.latest_raw_frame = frame
                     if settings.transforms_image:
                         frame = self.transformer.apply(frame, settings)
+                        analysis_frame = self.analysis_transformer.apply(analysis_frame, settings)
+                    # Motion and object detection run on the smaller analysis frame; boxes are
+                    # mapped back onto the full-resolution frame.
+                    scale_x = frame.shape[1] / analysis_frame.shape[1]
+                    scale_y = frame.shape[0] / analysis_frame.shape[0]
                     if self.snapshots is not None:
                         # The corrected frame, before detection boxes are drawn on it.
                         self.snapshots.maybe_capture(self.camera.id, frame, captured_wall_time)
@@ -192,12 +280,14 @@ class CameraWorker:
                         self.recorder.finish(now)
                         buffer.clear()
                     if self.motion_active:
-                        motion = self.motion.has_motion(frame)
+                        motion = self.motion.has_motion(analysis_frame)
                     else:
                         motion = False
                         last_detections, last_moving_detections = [], []
                     if self.motion_active and (motion or self.recorder.active) and now - last_inference >= self.settings.inference_interval:
-                        last_detections = self.detector.detect(frame)
+                        last_detections = scale_detections(
+                            self.detector.detect(analysis_frame), scale_x, scale_y,
+                        )
                         last_inference = now
                         last_moving_detections = self.notifications.observe_detections(
                             self.camera.id,
@@ -229,10 +319,12 @@ class CameraWorker:
                         if self.record_animal or detection.category != "animal"
                     ]
                     annotated = annotate(frame, detections) if detections else frame
-                    encoded, jpeg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 75])
-                    if not encoded:
-                        continue
-                    jpeg_bytes = jpeg.tobytes()
+                    jpeg_bytes = gpu_frames.encode_jpeg(annotated, 75)
+                    if jpeg_bytes is None:
+                        encoded, jpeg = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                        if not encoded:
+                            continue
+                        jpeg_bytes = jpeg.tobytes()
                     with self.frame_lock:
                         self.latest_jpeg = jpeg_bytes
                     with self.status_lock:
@@ -271,7 +363,9 @@ class CameraWorker:
                 self._set_status("error", str(error))
                 self.recorder.abort()
             finally:
-                capture.release()
+                source.close()
+                with self._source_lock:
+                    self._source = None
             if not self.stop_event.is_set():
                 self.stop_event.wait(1)
         self._set_status("stopped")
@@ -284,9 +378,9 @@ class CameraService:
         self.database = database
         self.notifications: EmailNotificationService | None = None
         self.snapshots: SnapshotArchiver | None = None
+        self.annotator: ClipAnnotator | None = None
         self.started = False
         self.started_at = time.time()
-        self.video_encoders: tuple[VideoEncoder, ...] = ()
         if not settings.cameras:
             LOGGER.warning("No cameras configured; add a camera from the configuration page.")
             self.detector = None
@@ -295,18 +389,18 @@ class CameraService:
             return
         if shutil.which(settings.ffmpeg_path) is None:
             raise RuntimeError(f"FFmpeg executable not found: {settings.ffmpeg_path}")
-        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
-        video_encoder = resolve_h264_encoders(settings.ffmpeg_path)
-        self.video_encoders = video_encoder
         self.detector = ObjectDetector(settings.model_path, settings.yolo_confidence)
         self.finalizer = ClipFinalizer()
         notifications = EmailNotificationService(database)
         self.notifications = notifications
         self.snapshots = SnapshotArchiver(settings.storage_dir, database.load_snapshot_settings())
+        self.annotator = ClipAnnotator(
+            database, self.detector, settings.storage_dir, settings.ffmpeg_path, output_width_from_env(),
+        )
         self.workers = {
             camera.id: CameraWorker(
-                camera, settings, database, self.detector, self.finalizer, video_encoder,
-                notifications, self.snapshots,
+                camera, settings, database, self.detector, self.finalizer,
+                notifications, self.snapshots, self.annotator,
             )
             for camera in settings.cameras
         }
@@ -316,6 +410,8 @@ class CameraService:
             return
         for worker in self.workers.values():
             worker.start()
+        if self.annotator is not None:
+            self.annotator.start()
         self.started = True
 
     def stop(self) -> None:
@@ -323,6 +419,8 @@ class CameraService:
             worker.stop()
         if self.finalizer is not None:
             self.finalizer.shutdown()
+        if self.annotator is not None:
+            self.annotator.stop()
         if self.notifications is not None:
             self.notifications.close()
         if self.snapshots is not None:

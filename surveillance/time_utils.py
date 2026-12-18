@@ -4,17 +4,21 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
+LOCALTIME_PATH = Path("/etc/localtime")
+TIMEZONE_FILE_PATH = Path("/etc/timezone")
+
+
 def server_timezone_name() -> str:
     candidates = [os.environ.get("TZ", "").lstrip(":")]
-    timezone_file = Path("/etc/timezone")
-    if timezone_file.is_file():
-        candidates.append(timezone_file.read_text(encoding="utf-8").strip())
-    localtime = Path("/etc/localtime")
-    if localtime.is_symlink():
-        resolved = str(localtime.resolve())
+    # /etc/localtime is what the C library (and so the rest of the system) uses, and what
+    # timedatectl changes; /etc/timezone can be left behind with an old zone.
+    if LOCALTIME_PATH.is_symlink():
+        resolved = str(LOCALTIME_PATH.resolve())
         marker = "/zoneinfo/"
         if marker in resolved:
             candidates.append(resolved.split(marker, 1)[1])
+    if TIMEZONE_FILE_PATH.is_file():
+        candidates.append(TIMEZONE_FILE_PATH.read_text(encoding="utf-8").strip())
 
     for candidate in candidates:
         if not candidate:

@@ -16,6 +16,16 @@ if [ ! -x "${GUNICORN}" ]; then
     exit 1
 fi
 
+# Jetson PyTorch wheels (pypi.jetson-ai-lab.io) link against CUDA libraries that
+# are installed into the venv as nvidia-*-cu12 pip packages instead of system-wide,
+# so put those library folders on the loader path.
+NVIDIA_LIB_DIRS="$(find "${APP_ROOT}"/venv/lib/python3*/site-packages/nvidia \
+    -mindepth 2 -maxdepth 2 -type d -name lib 2>/dev/null | sort | paste -sd: -)"
+if [ -n "${NVIDIA_LIB_DIRS}" ]; then
+    LD_LIBRARY_PATH="${NVIDIA_LIB_DIRS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    export LD_LIBRARY_PATH
+fi
+
 exec "${GUNICORN}" \
     --workers 1 \
     --threads 8 \

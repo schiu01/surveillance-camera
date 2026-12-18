@@ -360,6 +360,23 @@ class EmailNotificationServiceTests(unittest.TestCase):
 
         self.service._send_email.assert_not_called()
 
+    def test_first_notification_is_sent_soon_after_boot(self):
+        # time.monotonic() starts near zero at boot; the first alert must not be
+        # mistaken for one sent at monotonic time 0 and held back by the cooldown.
+        sent = threading.Event()
+        self.service._send_email = Mock(side_effect=lambda *args: sent.set() or True)
+
+        with patch("surveillance.notifications.time.monotonic", return_value=5.0):
+            self.service.observe_detections(
+                "front", "Front", [person_at(0.5, 0.65)], 1000, 1000
+            )
+            self.service.observe_detections(
+                "front", "Front", [person_at(0.5, 0.74)], 1000, 1000
+            )
+
+        self.assertTrue(sent.wait(1))
+        self.service._send_email.assert_called_once()
+
     def test_sends_whatsapp_only_when_channel_is_enabled(self):
         self.service.email_configuration["enabled"] = False
         self.service.whatsapp_configuration.update(

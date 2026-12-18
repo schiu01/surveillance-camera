@@ -37,6 +37,50 @@ class EventDatabaseTests(unittest.TestCase):
             "classes": {},
         })
 
+    def test_overlay_queue_returns_pending_clips_oldest_first(self):
+        first = self.add_event("2026-12-18T13:00:00Z")
+        self.database.set_overlay_state(first, "pending")
+        second = self.add_event("2026-12-18T13:01:00Z")
+        self.database.set_overlay_state(second, "pending")
+        self.add_event("2026-12-18T13:02:00Z")  # already done
+        self.assertEqual(self.database.next_pending_overlay()["id"], first)
+        self.database.set_overlay_state(first, "done")
+        self.database.set_overlay_state(second, "failed")
+        self.assertIsNone(self.database.next_pending_overlay())
+        self.assertEqual(self.database.overlay_counts(), {"pending": 0, "failed": 1})
+
+    def test_new_events_can_start_pending_and_lists_show_the_state(self):
+        self.database.add_event({
+            "camera_id": "front", "camera_name": "Front Door", "detected_at": "2026-12-18T13:00:00Z",
+            "clip_start": "2026-12-18T12:59:57Z", "clip_end": "2026-12-18T13:00:05Z", "duration": 8.0,
+            "video_path": "p.mp4", "thumbnail_path": "p.jpg", "persons": 1, "vehicles": 0,
+            "animals": 0, "classes": {}, "overlay_state": "pending",
+        })
+        self.add_event("2026-12-18T13:05:00Z")
+        events = self.database.list_events(local_datetime("2026-12-18T13:00:00Z").date().isoformat(), 10)
+        self.assertEqual({e["detected_at"]: e["overlay_state"] for e in events},
+                         {"2026-12-18T13:05:00Z": "done", "2026-12-18T13:00:00Z": "pending"})
+
+    def test_existing_databases_gain_the_overlay_column_as_done(self):
+        path = Path(self.temporary_directory.name) / "legacy-overlay.sqlite3"
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, camera_id TEXT NOT NULL, "
+                "camera_name TEXT NOT NULL, detected_at TEXT NOT NULL, clip_start TEXT NOT NULL, "
+                "clip_end TEXT NOT NULL, duration REAL NOT NULL, video_path TEXT NOT NULL UNIQUE, "
+                "thumbnail_path TEXT NOT NULL, persons INTEGER NOT NULL DEFAULT 0, "
+                "vehicles INTEGER NOT NULL DEFAULT 0, animals INTEGER NOT NULL DEFAULT 0, "
+                "classes_json TEXT NOT NULL DEFAULT '{}')"
+            )
+            connection.execute(
+                "INSERT INTO events (camera_id, camera_name, detected_at, clip_start, clip_end, duration, "
+                "video_path, thumbnail_path) VALUES ('front', 'Front', '2026-12-01T00:00:00Z', "
+                "'2026-12-01T00:00:00Z', '2026-12-01T00:00:08Z', 8, 'old.mp4', 'old.jpg')"
+            )
+        migrated = EventDatabase(path)
+        self.assertEqual(migrated.get_event(1)["overlay_state"], "done")
+        self.assertIsNone(migrated.next_pending_overlay())
+
     def test_configuration_initialization_and_password_preservation(self):
         defaults = {
             "model_path": "yolov8n.pt",

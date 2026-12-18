@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 import cv2
 import numpy as np
 
+from surveillance import gpu_frames
+
 ROTATIONS = (0, 90, 180, 270)
 MAX_STRAIGHTEN_DEGREES = 45.0
 # always: on all the time; off: never; active_during: on only inside the windows;
@@ -179,9 +181,11 @@ _ROTATE_CODES = {
 class FrameTransformer:
     """Apply a camera's rotation and straighten angle, caching the warp matrix."""
 
-    def __init__(self) -> None:
+    def __init__(self, use_gpu: bool = False) -> None:
         self._matrix_key: tuple | None = None
         self._matrix: np.ndarray | None = None
+        # Warp on the GPU when available (see surveillance.gpu_frames); for full-size frames.
+        self.use_gpu = use_gpu
 
     def apply(self, frame: np.ndarray, settings: CameraCaptureSettings) -> np.ndarray:
         if settings.rotation:
@@ -192,7 +196,8 @@ class FrameTransformer:
             if key != self._matrix_key:
                 self._matrix = straighten_matrix(width, height, settings.straighten)
                 self._matrix_key = key
-            frame = cv2.warpAffine(
+            warped = gpu_frames.warp_affine(frame, self._matrix) if self.use_gpu else None
+            frame = warped if warped is not None else cv2.warpAffine(
                 frame, self._matrix, (width, height),
                 flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0),
             )

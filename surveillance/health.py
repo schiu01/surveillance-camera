@@ -11,6 +11,7 @@ from typing import Any
 
 from surveillance.cleanup import disk_usage
 from surveillance.notifications import get_whatsapp_bridge_status
+from surveillance.segments import LONG_KEYFRAME_INTERVAL_SECONDS
 
 LOGGER = logging.getLogger(__name__)
 
@@ -19,6 +20,8 @@ _SEVERITY = {INFO: 0, OK: 0, WARNING: 1, ERROR: 2}
 # A connected camera that has not produced a frame for this long is reported as stale.
 STALE_FRAME_SECONDS = 30
 DISK_ERROR_PERCENT = 97.0
+# More clips than this waiting for their detection boxes means processing is falling behind.
+OVERLAY_BACKLOG_WARNING = 50
 GPU_PROBE_CACHE_SECONDS = 60
 
 _gpu_probe_lock = threading.Lock()
@@ -148,47 +151,96 @@ def check_gpu() -> dict[str, Any]:
     return _check("gpu", "GPU driver", OK, f"Driver is working ({names}).", details)
 
 
-def check_encoding(service: Any) -> dict[str, Any]:
-    encoders = list(getattr(service, "video_encoders", ()) or ())
+def check_recording(service: Any) -> dict[str, Any]:
+    """Clips are cut from a stream-copied buffer of each camera's video (no encoding)."""
     workers = getattr(service, "workers", {}) or {}
     if not workers:
-        return _check("encoding", "Video encoding", INFO, "No cameras configured.")
-    details = [_detail(
-        "Encoders (in order of preference)",
-        ", ".join(f"{encoder.codec} ({encoder.ffmpeg_path})" for encoder in encoders) or "—",
-    )]
-    status, summary = OK, "Recordings are being saved."
+        return _check("recording", "Recording", INFO, "No cameras configured.")
+    details = []
     saved = failed = 0
-    failing_cameras = []
-    used_fallback = False
+    failing, buffer_down = [], []
     for camera_id, worker in workers.items():
+        name = getattr(getattr(worker, "camera", None), "name", camera_id)
+        segments = getattr(worker, "segments", None)
+        status = segments.status() if segments is not None else None
+        if status is not None:
+            if not status["enabled"]:
+                details.append(_detail(name, "paused (recording or motion detection is scheduled off)"))
+            elif status["last_error"]:
+                buffer_down.append(name)
+                details.append(_detail(name, f"video buffer not running — {status['last_error']}", ERROR))
+            elif not status["running"]:
+                details.append(_detail(name, "video buffer starting"))
+            else:
+                parts = [status["video_codec"].upper() if status["video_codec"] else "unknown codec"]
+                if status["width"] and status["height"]:
+                    parts.append(f"{status['width']}×{status['height']}")
+                parts.append(f"audio {status['audio_codec']}" if status["audio_codec"] else "no audio")
+                interval = status["keyframe_interval"]
+                if interval is not None:
+                    parts.append(f"keyframe every {interval:.1f}s")
+                details.append(_detail(name, ", ".join(parts), OK))
+                if status["video_codec"] == "hevc":
+                    details.append(_detail(
+                        f"{name}: H.265 clips",
+                        "Play in Safari and Edge, and in Chrome where hardware HEVC decoding is "
+                        "available, but not in most Firefox versions. Set the camera's main "
+                        "stream to H.264 for clips that play everywhere.",
+                        WARNING,
+                    ))
+                if interval is not None and interval > LONG_KEYFRAME_INTERVAL_SECONDS:
+                    details.append(_detail(
+                        f"{name}: keyframe interval",
+                        f"Clips start at a keyframe, so they can begin up to {interval:.0f}s before "
+                        "the event. Set the camera's I-frame interval to 2 seconds.",
+                        WARNING,
+                    ))
         recorder_health = getattr(getattr(worker, "recorder", None), "health", None)
         if not callable(recorder_health):
             continue
         health = recorder_health()
         saved += health["clips_saved"]
         failed += health["clips_failed"]
-        if health["last_encoder"] and encoders and health["last_encoder"] != (
-            f"{encoders[0].codec} ({encoders[0].ffmpeg_path})"
-        ):
-            used_fallback = True
         if health["last_failure_at"] and (health["last_saved_at"] or 0) < health["last_failure_at"]:
-            failing_cameras.append(camera_id)
+            failing.append(camera_id)
             details.append(_detail(
                 f"{camera_id}: last clip failed",
                 f"{_iso(health['last_failure_at'])} — {health['last_failure']}", ERROR,
             ))
     details.append(_detail("Clips saved since start", saved))
     details.append(_detail("Clips failed since start", failed, WARNING if failed else None))
-    if not encoders:
-        status, summary = ERROR, "No working video encoder was found."
-    elif failing_cameras:
-        status, summary = ERROR, f"The most recent clip failed to save for: {', '.join(failing_cameras)}."
-    elif used_fallback:
-        status, summary = WARNING, "Recordings are being saved with a fallback encoder."
-    elif not any(encoder.codec == "h264_nvenc" for encoder in encoders) and _probe_gpu().get("installed"):
-        status, summary = WARNING, "GPU video encoding is unavailable; clips are encoded on the CPU."
-    return _check("encoding", "Video encoding", status, summary, details)
+    overlay_warning = None
+    annotator = getattr(service, "annotator", None)
+    if annotator is not None:
+        overlay = annotator.status()
+        if not overlay["enabled"]:
+            details.append(_detail("Detection boxes in clips", "off (RECORDING_OVERLAY_WIDTH=0)"))
+        else:
+            speed = overlay["seconds_per_clip_second"]
+            details.append(_detail(
+                "Detection boxes in clips",
+                f"{overlay['pending']} waiting · {overlay['processed']} added since start"
+                + (f" · {speed:.1f}s of processing per second of video" if speed else "")
+                + f" · up to {overlay['output_width']}px wide",
+            ))
+            if overlay["pending"] > OVERLAY_BACKLOG_WARNING:
+                overlay_warning = f"{overlay['pending']} clips are waiting for detection boxes."
+            if overlay["failed"]:
+                details.append(_detail(
+                    "Clips left without boxes",
+                    f"{overlay['failed']}" + (f" — {overlay['last_error']}" if overlay["last_error"] else ""),
+                    WARNING,
+                ))
+    if failing:
+        return _check("recording", "Recording", ERROR,
+                      f"The most recent clip failed to save for: {', '.join(failing)}.", details)
+    if buffer_down:
+        return _check("recording", "Recording", ERROR,
+                      f"Video is not being buffered for: {', '.join(buffer_down)}.", details)
+    if overlay_warning:
+        return _check("recording", "Recording", WARNING, overlay_warning, details)
+    return _check("recording", "Recording", OK,
+                  "Clips are saved from the camera's own stream.", details)
 
 
 def check_cameras(service: Any, database: Any) -> dict[str, Any]:
@@ -218,6 +270,9 @@ def check_cameras(service: Any, database: Any) -> dict[str, Any]:
             parts.append(f"no frame for {int(frame_age)}s")
         if frame_age is not None and camera_status == OK:
             parts.append(f"last frame {int(frame_age)}s ago")
+        decoder = worker_status.get("decoder")
+        if decoder and state == "connected":
+            parts.append("GPU decoding" if decoder == "cuda" else "CPU decoding")
         if camera.get("last_error") and state != "connected":
             parts.append(camera["last_error"])
         if camera.get("recording_active") is False:
@@ -321,7 +376,7 @@ def collect_health(settings: Any, database: Any, service: Any) -> dict[str, Any]
     for run in (
         lambda: check_detection(service),
         check_gpu,
-        lambda: check_encoding(service),
+        lambda: check_recording(service),
         lambda: check_cameras(service, database),
         lambda: check_storage(settings, database),
         lambda: check_notifications(database),

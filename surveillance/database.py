@@ -61,6 +61,16 @@ class EventDatabase:
                 """
             )
             connection.execute("CREATE INDEX IF NOT EXISTS events_detected_at_idx ON events(detected_at)")
+            event_columns = {row["name"] for row in connection.execute("PRAGMA table_info(events)")}
+            if "overlay_state" not in event_columns:
+                # pending: detection boxes are still being drawn into the clip.
+                connection.execute(
+                    "ALTER TABLE events ADD COLUMN overlay_state TEXT NOT NULL DEFAULT 'done'"
+                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS events_overlay_pending_idx ON events(id) "
+                "WHERE overlay_state = 'pending'"
+            )
             connection.execute("CREATE INDEX IF NOT EXISTS events_camera_idx ON events(camera_id, detected_at)")
             connection.execute(
                 """
@@ -713,14 +723,16 @@ class EventDatabase:
                 """
                 INSERT INTO events (
                     camera_id, camera_name, detected_at, clip_start, clip_end, duration,
-                    video_path, thumbnail_path, persons, vehicles, animals, classes_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    video_path, thumbnail_path, persons, vehicles, animals, classes_json,
+                    overlay_state
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event["camera_id"], event["camera_name"], event["detected_at"],
                     event["clip_start"], event["clip_end"], event["duration"],
                     event["video_path"], event["thumbnail_path"], event["persons"],
                     event["vehicles"], event["animals"], json.dumps(event["classes"]),
+                    event.get("overlay_state", "done"),
                 ),
             )
             event_id = int(cursor.lastrowid)
@@ -826,7 +838,7 @@ class EventDatabase:
             rows = connection.execute(
                 f"""
                 SELECT id, camera_id, camera_name, detected_at, duration,
-                       thumbnail_path, persons, vehicles, animals, classes_json,
+                       thumbnail_path, persons, vehicles, animals, classes_json, overlay_state,
                        (
                            SELECT GROUP_CONCAT(DISTINCT delivery.channel)
                            FROM notification_deliveries AS delivery
@@ -1572,6 +1584,28 @@ class EventDatabase:
             start_time.strftime("%Y-%m-%d %H:%M:%S"),
             end_time.strftime("%Y-%m-%d %H:%M:%S"),
         )
+
+    def next_pending_overlay(self) -> dict[str, Any] | None:
+        """The oldest event whose clip is still waiting for detection boxes."""
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT id, camera_id, video_path, duration FROM events "
+                "WHERE overlay_state = 'pending' ORDER BY id LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_overlay_state(self, event_id: int, state: str) -> None:
+        with self.connect() as connection:
+            connection.execute("UPDATE events SET overlay_state = ? WHERE id = ?", (state, event_id))
+
+    def overlay_counts(self) -> dict[str, int]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                "SELECT overlay_state, COUNT(*) AS count FROM events "
+                "WHERE overlay_state IN ('pending', 'failed') GROUP BY overlay_state"
+            ).fetchall()
+        counts = {row["overlay_state"]: row["count"] for row in rows}
+        return {"pending": counts.get("pending", 0), "failed": counts.get("failed", 0)}
 
     def get_event(self, event_id: int) -> dict[str, Any] | None:
         with self.connect() as connection:

@@ -1,0 +1,11 @@
+[Unit]
+Description=Update MaxMind GeoLite2 databases twice a week
+
+[Timer]
+# MaxMind publishes GeoLite2 updates on Tuesdays and Fridays.
+OnCalendar=Tue,Fri *-*-* 06:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

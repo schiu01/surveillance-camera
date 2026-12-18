@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from surveillance import health
-from surveillance.recorder import VideoEncoder
 
 
 class FakeRecorder:
@@ -21,43 +20,88 @@ class FakeRecorder:
         return dict(self.values)
 
 
+class FakeSegments:
+    def __init__(self, **values):
+        self.values = {
+            "enabled": True, "running": True, "video_codec": "h264", "width": 1920, "height": 1080,
+            "audio_codec": "aac", "keyframe_interval": 2.0, "last_segment_at": time.time(),
+            "last_error": None, "restarts": 0,
+        }
+        self.values.update(values)
+
+    def status(self):
+        return dict(self.values)
+
+
 class FakeWorker:
-    def __init__(self, recorder, last_frame=None):
+    def __init__(self, recorder, last_frame=None, segments=None):
         self.recorder = recorder
         self.last_frame = last_frame
+        self.camera = SimpleNamespace(name="Front Door")
+        self.segments = segments or FakeSegments()
 
     def get_status(self):
         return {"state": "connected", "last_error": None, "last_frame": self.last_frame}
 
 
-NVENC = VideoEncoder("/usr/local/bin/ffmpeg", "h264_nvenc")
-X264 = VideoEncoder("/usr/bin/ffmpeg", "libx264")
+class RecordingCheckTests(unittest.TestCase):
+    def check(self, recorder=None, **segment_values):
+        worker = FakeWorker(recorder or FakeRecorder(), segments=FakeSegments(**segment_values))
+        return health.check_recording(SimpleNamespace(workers={"front": worker}))
 
-
-class EncodingCheckTests(unittest.TestCase):
-    def service(self, encoders, recorder):
-        return SimpleNamespace(video_encoders=encoders, workers={"front": FakeWorker(recorder)})
-
-    def test_ok_when_preferred_encoder_saves_clips(self):
-        recorder = FakeRecorder(clips_saved=3, last_saved_at=time.time(), last_encoder="h264_nvenc (/usr/local/bin/ffmpeg)")
-        check = health.check_encoding(self.service((NVENC, X264), recorder))
+    def test_ok_when_buffer_runs_and_clips_save(self):
+        check = self.check(FakeRecorder(clips_saved=3, last_saved_at=time.time()))
         self.assertEqual(check["status"], "ok")
+        self.assertIn("H264, 1920×1080, audio aac, keyframe every 2.0s",
+                      [detail["value"] for detail in check["details"]])
 
     def test_error_when_latest_clip_failed(self):
-        recorder = FakeRecorder(clips_failed=2, last_saved_at=100.0, last_failure_at=200.0, last_failure="FFmpeg exited with status 171")
-        check = health.check_encoding(self.service((NVENC,), recorder))
+        recorder = FakeRecorder(clips_failed=2, last_saved_at=100.0, last_failure_at=200.0,
+                                last_failure="No buffered video.")
+        check = self.check(recorder)
         self.assertEqual(check["status"], "error")
         self.assertIn("front", check["summary"])
 
-    def test_warning_when_fallback_encoder_was_used(self):
-        recorder = FakeRecorder(clips_saved=1, last_saved_at=time.time(), last_encoder="libx264 (/usr/bin/ffmpeg)")
-        check = health.check_encoding(self.service((NVENC, X264), recorder))
+    def test_error_when_buffer_cannot_reach_camera(self):
+        check = self.check(running=False, last_error="Connection refused")
+        self.assertEqual(check["status"], "error")
+        self.assertIn("Front Door", check["summary"])
+
+    def test_starting_and_paused_buffers_are_not_errors(self):
+        self.assertEqual(self.check(running=False)["status"], "ok")
+        self.assertEqual(self.check(enabled=False, running=False)["status"], "ok")
+
+    def test_hevc_and_long_keyframe_interval_are_flagged_in_details(self):
+        check = self.check(video_codec="hevc", keyframe_interval=22.0)
+        self.assertEqual(check["status"], "ok")
+        flagged = [detail["label"] for detail in check["details"] if detail["status"] == "warning"]
+        self.assertEqual(flagged, ["Front Door: H.265 clips", "Front Door: keyframe interval"])
+
+    def test_no_cameras_is_informational(self):
+        self.assertEqual(health.check_recording(SimpleNamespace(workers={}))["status"], "info")
+
+    def overlay_check(self, **values):
+        overlay = {"enabled": True, "output_width": 2560, "processed": 4, "failed": 0, "last_error": None,
+                   "last_finished_at": None, "seconds_per_clip_second": 1.2, "pending": 2}
+        overlay.update(values)
+        worker = FakeWorker(FakeRecorder())
+        service = SimpleNamespace(workers={"front": worker}, annotator=SimpleNamespace(status=lambda: overlay))
+        return health.check_recording(service)
+
+    def test_overlay_progress_is_reported(self):
+        check = self.overlay_check()
+        self.assertEqual(check["status"], "ok")
+        values = {detail["label"]: detail["value"] for detail in check["details"]}
+        self.assertIn("2 waiting", values["Detection boxes in clips"])
+
+    def test_large_overlay_backlog_is_a_warning(self):
+        check = self.overlay_check(pending=health.OVERLAY_BACKLOG_WARNING + 1)
         self.assertEqual(check["status"], "warning")
 
-    def test_warning_when_gpu_encoder_is_unavailable_on_a_gpu_machine(self):
-        with patch("surveillance.health._probe_gpu", return_value={"installed": True}):
-            check = health.check_encoding(self.service((X264,), FakeRecorder()))
-        self.assertEqual(check["status"], "warning")
+    def test_failed_overlays_are_flagged(self):
+        check = self.overlay_check(failed=1, last_error="Event 7: Decoding failed")
+        flagged = [detail for detail in check["details"] if detail["label"] == "Clips left without boxes"]
+        self.assertEqual(flagged[0]["status"], "warning")
 
 
 class GpuCheckTests(unittest.TestCase):

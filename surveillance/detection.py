@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -18,6 +19,22 @@ class Detection:
     category: str
     confidence: float
     box: tuple[int, int, int, int]
+
+
+def scale_detections(detections: list[Detection], scale_x: float, scale_y: float) -> list[Detection]:
+    """Map boxes found on a downscaled analysis frame onto the full-resolution frame."""
+    if scale_x == 1 and scale_y == 1:
+        return detections
+    return [
+        Detection(
+            detection.label, detection.category, detection.confidence,
+            (
+                round(detection.box[0] * scale_x), round(detection.box[1] * scale_y),
+                round(detection.box[2] * scale_x), round(detection.box[3] * scale_y),
+            ),
+        )
+        for detection in detections
+    ]
 
 
 class MotionDetector:
@@ -63,11 +80,37 @@ class ObjectDetector:
         self.last_inference_at: float | None = None
         self.average_inference_ms: float | None = None
         self.device = self._select_device()
+        self.model_path = model_path
+        if model_path.endswith(".engine"):
+            self._load_engine_or_fallback(model_path)
         LOGGER.info(
-            "Object detection device=%s%s",
+            "Object detection device=%s model=%s%s",
             self.device,
+            self.model_path,
             f" gpu={self.gpu_name}" if self.gpu_name else f" reason={self.cpu_reason}",
         )
+
+    def _load_engine_or_fallback(self, engine_path: str) -> None:
+        """Warm up a TensorRT engine now; fall back to the matching .pt model if it cannot run.
+
+        Ultralytics only loads an engine on the first prediction, so without this a broken
+        engine (e.g. built for another TensorRT version or GPU) would fail every detection.
+        """
+        try:
+            if not self.using_gpu:
+                raise RuntimeError("TensorRT engines need a CUDA GPU")
+            self.model.predict(
+                np.zeros((640, 640, 3), dtype=np.uint8), device=self.device,
+                imgsz=640, half=True, verbose=False,
+            )
+        except Exception as error:
+            fallback = str(Path(engine_path).with_suffix(".pt"))
+            LOGGER.warning(
+                "TensorRT engine %s could not be used, falling back to %s: %s",
+                engine_path, fallback, error,
+            )
+            self.model = YOLO(fallback)
+            self.model_path = fallback
 
     @property
     def using_gpu(self) -> bool:

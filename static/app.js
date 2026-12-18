@@ -1021,7 +1021,13 @@ function renderEvents() {
     const notificationStatus = alertChannels.length
       ? `<span class="notification-status-icon notification-sent" role="img" aria-label="Notification sent" title="Notification sent"><span aria-hidden="true">✓</span></span>`
       : `<span class="notification-status-icon notification-not-sent" role="img" aria-label="Notification not sent" title="Notification not sent"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4M4 4l16 16"/></svg></span>`;
-    card.innerHTML = `<div class="thumbnail-wrap"><img src="${event.thumbnail_url}" alt="" loading="lazy">${alertBadge}${notificationStatus}<span class="play-icon">▶</span><span class="duration">${Math.round(event.duration)} sec</span></div><div class="event-card-body"><div class="event-card-top"><strong>${escapeHtml(event.camera_name)}</strong><time>${formatTime(event.detected_at)}</time></div><div class="event-card-tags">${labels.length ? labels.map(label => `<span>${escapeHtml(label)}</span>`).join("") : "<span>Motion event</span>"}</div></div>`;
+    // The clip is saved before its detection boxes are drawn in; the page refresh clears this.
+    const processing = event.overlay_state === "pending";
+    const mediaState = processing
+      ? `<span class="processing-overlay" title="Detection boxes are being added to this video. It plays now without them."><span class="processing-spinner" aria-hidden="true"></span>Processing video…</span>`
+      : `<span class="play-icon">▶</span>`;
+    if (processing) card.classList.add("is-processing");
+    card.innerHTML = `<div class="thumbnail-wrap"><img src="${event.thumbnail_url}" alt="" loading="lazy">${alertBadge}${notificationStatus}${mediaState}<span class="duration">${Math.round(event.duration)} sec</span></div><div class="event-card-body"><div class="event-card-top"><strong>${escapeHtml(event.camera_name)}</strong><time>${formatTime(event.detected_at)}</time></div><div class="event-card-tags">${labels.length ? labels.map(label => `<span>${escapeHtml(label)}</span>`).join("") : "<span>Motion event</span>"}</div></div>`;
     card.addEventListener("click", () => openEvent(event));
     eventGrid.append(card);
   });

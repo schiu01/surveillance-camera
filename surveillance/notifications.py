@@ -403,8 +403,10 @@ class EmailNotificationService:
                 )
                 channel_cooldown = int(channel_config.get("cooldown_minutes", 60)) * 60
                 with self.cooldown_lock:
-                    last_sent = self.cooldowns.get(cooldown_key, 0.0)
-                    if now - last_sent < channel_cooldown:
+                    # No default of 0.0: monotonic time starts near zero at boot, so
+                    # that would suppress every alert for the first cooldown period.
+                    last_sent = self.cooldowns.get(cooldown_key)
+                    if last_sent is not None and now - last_sent < channel_cooldown:
                         continue
                     self.cooldowns[cooldown_key] = now
                 if channel == "whatsapp":

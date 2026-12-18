@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Watchtower · Camera surveillance</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='date-nav-v2') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='overlay-v1') }}">
 </head>
 <body data-app-base="{{ url_for('web.index').rstrip('/') }}" data-timezone="{{ server_timezone }}">
   <aside class="sidebar">
@@ -164,6 +164,6 @@
     <video id="event-video" controls playsinline></video>
     <div id="event-tags" class="event-tags"></div>
   </dialog>
-  <script src="{{ url_for('static', filename='app.js', v='date-nav-v2') }}" defer></script>
+  <script src="{{ url_for('static', filename='app.js', v='overlay-v1') }}" defer></script>
 </body>
 </html>

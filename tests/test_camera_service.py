@@ -24,6 +24,7 @@ class CameraWorkerScheduleTests(unittest.TestCase):
         worker.recording_active = True
         worker.motion_active = True
         worker._schedule_checked = 0.0
+        worker.segments = SimpleNamespace(set_enabled=lambda enabled: setattr(worker, "buffering", enabled))
         worker.update_capture_settings(settings)
         return worker
 
@@ -39,6 +40,12 @@ class CameraWorkerScheduleTests(unittest.TestCase):
         worker._refresh_schedule(101.0)  # an update forces an immediate re-check
         self.assertTrue(worker.recording_active)
         self.assertFalse(worker.motion_active)
+        self.assertFalse(worker.buffering)  # no clips without motion detection
+
+    def test_video_buffer_runs_while_recording_and_motion_are_on(self):
+        worker = self._worker(CameraCaptureSettings())
+        worker._refresh_schedule(100.0)
+        self.assertTrue(worker.buffering)
 
     def test_schedule_is_rechecked_periodically_not_every_frame(self):
         worker = self._worker(CameraCaptureSettings())

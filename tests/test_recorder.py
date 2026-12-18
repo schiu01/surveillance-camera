@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -5,19 +6,8 @@ from unittest.mock import patch
 
 from surveillance.config import CameraConfig
 from surveillance.detection import Detection
-from surveillance.recorder import EventRecorder, FrameSample, VideoEncoder
-
-
-class FakeWriter:
-    def __init__(self):
-        self.released = False
-        self.frames = []
-
-    def release(self):
-        self.released = True
-
-    def write(self, frame):
-        self.frames.append(frame)
+from surveillance.recorder import EventRecorder, FrameSample
+from surveillance.segments import ClipUnavailableError
 
 
 class FakeExecutor:
@@ -28,197 +18,176 @@ class FakeExecutor:
         self.submissions.append((function, argument))
 
 
+class FakeSegments:
+    def __init__(self, result=(98.0, 110.0), error=None):
+        self.result = result
+        self.error = error
+        self.calls = []
+
+    def write_clip(self, start, end, destination, rotation=0):
+        self.calls.append((start, end, destination, rotation))
+        if self.error:
+            raise self.error
+        destination.write_bytes(b"mp4")
+        return self.result
+
+
+class FakeDatabase:
+    def __init__(self):
+        self.events = []
+
+    def add_event(self, event):
+        self.events.append(event)
+
+
+CAMERA = CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main")
+
+
 class EventRecorderTests(unittest.TestCase):
-    def create_recorder(self):
+    def create_recorder(self, segments=None, database=None, storage_dir=None):
         return EventRecorder(
-            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
+            CAMERA,
             SimpleNamespace(
-                capture_fps=8, event_absence_seconds=3, event_max_seconds=25
+                capture_fps=8, event_absence_seconds=3, event_max_seconds=25,
+                storage_dir=storage_dir or Path("."),
             ),
-            object(),
+            database or object(),
             FakeExecutor(),
-            None,
-            "libx264",
+            segments or FakeSegments(),
         )
+
+    def open_clip(self, recorder, start=100.0, detection=103.0, last=105.0):
+        recorder.start(
+            [FrameSample(start, b"first", "2026-12-18T12:00:00Z"),
+             FrameSample(detection, b"thumb", "2026-12-18T12:00:03Z")],
+            [Detection("person", "person", 0.9, (0, 0, 10, 10))],
+        )
+        recorder.last_detected = last
+
+    def test_start_uses_the_buffered_preroll_and_last_sample(self):
+        recorder = self.create_recorder()
+        self.open_clip(recorder)
+        self.assertTrue(recorder.active)
+        self.assertEqual(recorder.start_monotonic, 100.0)
+        self.assertEqual(recorder.detection_monotonic, 103.0)
+        self.assertEqual(recorder.thumbnail, b"thumb")
+        self.assertEqual(recorder.detected_at, "2026-12-18T12:00:03Z")
+        self.assertEqual(recorder.counts["person"], 1)
 
     def test_waits_three_seconds_after_the_last_detection_before_finishing(self):
         recorder = self.create_recorder()
-        recorder.writer = FakeWriter()
-        recorder.start_monotonic = 100.0
-        recorder.detection_monotonic = 103.0
-        recorder.last_detected = 105.0
-
+        self.open_clip(recorder)
         self.assertFalse(recorder.should_finish(107.99))
         self.assertTrue(recorder.should_finish(108.0))
 
     def test_uses_configured_quiet_time_after_the_last_detection(self):
         recorder = self.create_recorder()
-        recorder.writer = FakeWriter()
-        recorder.start_monotonic = 100.0
-        recorder.detection_monotonic = 103.0
-        recorder.last_detected = 105.0
+        self.open_clip(recorder)
         recorder.settings.event_absence_seconds = 6
-
         self.assertFalse(recorder.should_finish(110.99))
         self.assertTrue(recorder.should_finish(111.0))
 
     def test_detected_stationary_object_keeps_recording_open(self):
         recorder = self.create_recorder()
-        recorder.writer = FakeWriter()
-        recorder.start_monotonic = 100.0
-        recorder.detection_monotonic = 103.0
-        recorder.last_detected = 105.0
+        self.open_clip(recorder)
         vehicle = Detection("car", "vehicle", 0.9, (100, 100, 300, 300))
-
-        with patch("surveillance.recorder.cv2.imdecode", return_value=object()):
-            recorder.write(FrameSample(108.0, b"frame", "present"), [vehicle])
-
+        recorder.write(FrameSample(108.0, b"frame", "present"), [vehicle])
         self.assertEqual(recorder.last_detected, 108.0)
+        self.assertEqual(recorder.counts["vehicle"], 1)
         self.assertFalse(recorder.should_finish(108.0))
 
     def test_stops_ten_seconds_after_the_trigger_when_object_remains_detected(self):
         recorder = self.create_recorder()
-        recorder.writer = FakeWriter()
-        recorder.start_monotonic = 100.0
-        recorder.detection_monotonic = 103.0
-        recorder.last_detected = 112.9
+        self.open_clip(recorder, last=112.9)
         recorder.settings.event_absence_seconds = 30
-
         self.assertFalse(recorder.should_finish(112.99))
         self.assertTrue(recorder.should_finish(113.0))
 
     def test_maximum_clip_length_includes_preroll(self):
         recorder = self.create_recorder()
-        writer = FakeWriter()
-        recorder.writer = writer
-        recorder.start_monotonic = 100.0
-        recorder.detection_monotonic = 115.0
-        recorder.last_detected = 122.0
+        self.open_clip(recorder, detection=115.0, last=122.0)
         recorder.settings.event_absence_seconds = 30
         recorder.settings.event_max_seconds = 40
-
         self.assertFalse(recorder.should_finish(124.99))
         self.assertTrue(recorder.should_finish(125.0))
-        with patch("surveillance.recorder.cv2.imdecode", return_value=object()):
-            recorder._write(FrameSample(130.0, b"frame", "end"))
-        self.assertEqual(len(writer.frames), 25 * 8)
+        recorder.finish(130.0)
+        self.assertEqual(recorder.executor.submissions[0][1].end_monotonic, 125.0)
 
-    def test_duplicates_frames_to_preserve_elapsed_duration(self):
+    def test_inactive_recorder_never_finishes(self):
         recorder = self.create_recorder()
-        writer = FakeWriter()
-        recorder.writer = writer
-        recorder.start_monotonic = 100.0
-        recorder.detection_monotonic = 100.0
-        frame = object()
+        self.assertFalse(recorder.should_finish(1000.0))
+        recorder.finish(1000.0)
+        self.assertEqual(recorder.executor.submissions, [])
 
-        with patch("surveillance.recorder.cv2.imdecode", return_value=frame):
-            recorder._write(FrameSample(100.0, b"frame", "start"))
-            recorder._write(FrameSample(100.5, b"frame", "later"))
-
-        self.assertEqual(len(writer.frames), 5)
-        self.assertAlmostEqual(
-            recorder.frames_written / recorder.settings.capture_fps, 0.625
-        )
-
-    def test_finish_sets_clip_end_time_and_submits_finalization(self):
+    def test_finish_submits_the_clip_window_and_rotation(self):
         recorder = self.create_recorder()
-        executor = recorder.executor
-        writer = FakeWriter()
-        recorder.writer = writer
-        recorder.video_temp_path = Path("event.mp4")
-        recorder.detected_at = "2026-10-31T00:00:00+00:00"
-        recorder.started_at = "2026-10-31T00:00:00+00:00"
-        recorder.start_monotonic = 100.0
-        recorder.detection_monotonic = 103.0
-        recorder.frames_written = 40
-        recorder.thumbnail = b"thumbnail"
-        recorder.counts = {"person": 1, "vehicle": 0, "animal": 0}
+        recorder.rotation = 90
+        self.open_clip(recorder)
+        recorder.finish(108.0)
+        self.assertFalse(recorder.active)
+        clip = recorder.executor.submissions[0][1]
+        self.assertEqual((clip.start_monotonic, clip.end_monotonic), (100.0, 108.0))
+        self.assertEqual(clip.rotation, 90)
+        self.assertEqual(clip.thumbnail, b"thumb")
+        self.assertEqual(recorder.counts["person"], 0)
 
-        with patch("surveillance.recorder.time.time", return_value=1000.0), patch(
-            "surveillance.recorder.time.monotonic", return_value=1002.0
-        ):
-            recorder.finish(1005.0)
+    def test_persist_saves_the_clip_with_the_times_the_video_covers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = FakeDatabase()
+            segments = FakeSegments(result=(98.0, 108.0))
+            recorder = self.create_recorder(segments, database, Path(folder))
+            self.open_clip(recorder)
+            recorder.finish(108.0)
+            function, clip = recorder.executor.submissions[0]
+            with patch("surveillance.recorder.time.time", return_value=2000.0), \
+                    patch("surveillance.recorder.time.monotonic", return_value=110.0):
+                function(clip)
+            event = database.events[0]
+            self.assertEqual(event["duration"], 10.0)
+            self.assertEqual(event["clip_start"], "1970-01-01T00:33:08+00:00")  # 2000 - 12 s
+            self.assertEqual(event["clip_end"], "1970-01-01T00:33:18+00:00")
+            self.assertTrue((Path(folder) / event["video_path"]).is_file())
+            self.assertEqual((Path(folder) / event["thumbnail_path"]).read_bytes(), b"thumb")
+            self.assertEqual(recorder.clips_saved, 1)
+            self.assertEqual(segments.calls[0][:2], (100.0, 108.0))
 
-        self.assertTrue(writer.released)
-        self.assertIsNone(recorder.writer)
-        self.assertTrue(executor.submissions[0][1].ended_at.endswith("00:16:43+00:00"))
-        self.assertEqual(executor.submissions[0][1].end_monotonic, 1005.0)
-        self.assertEqual(executor.submissions[0][1].video_duration, 5)
+    def test_saved_clip_waits_for_boxes_when_an_annotator_is_attached(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = FakeDatabase()
+            recorder = self.create_recorder(FakeSegments(result=(98.0, 108.0)), database, Path(folder))
+            woken = []
+            recorder.on_clip_saved = lambda: woken.append(True)
+            self.open_clip(recorder)
+            recorder.finish(108.0)
+            function, clip = recorder.executor.submissions[0]
+            function(clip)
+            self.assertEqual(database.events[0]["overlay_state"], "pending")
+            self.assertEqual(woken, [True])
 
+    def test_without_an_annotator_clips_are_done_at_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = FakeDatabase()
+            recorder = self.create_recorder(FakeSegments(result=(98.0, 108.0)), database, Path(folder))
+            self.open_clip(recorder)
+            recorder.finish(108.0)
+            function, clip = recorder.executor.submissions[0]
+            function(clip)
+            self.assertEqual(database.events[0]["overlay_state"], "done")
 
-class EncodeCommandTests(unittest.TestCase):
-    def encode_command(self, encoder):
-        recorder = EventRecorder(
-            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
-            SimpleNamespace(capture_fps=8, event_absence_seconds=3, event_max_seconds=25, ffmpeg_path="ffmpeg"),
-            object(), FakeExecutor(), None, encoder,
-        )
-        with patch("surveillance.recorder.subprocess.run") as run:
-            recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
-        return run.call_args.args[0]
-
-    def test_nvenc_scales_oversized_clips_to_the_encoder_limit(self):
-        command = self.encode_command("h264_nvenc")
-        scale = command[command.index("-vf") + 1]
-        self.assertIn("min(4096,iw)", scale)
-        self.assertIn("min(4096,ih)", scale)
-        self.assertIn("force_original_aspect_ratio=decrease", scale)
-        self.assertLess(command.index("-vf"), command.index("-c:v"))
-
-    def test_libx264_keeps_full_resolution(self):
-        self.assertNotIn("-vf", self.encode_command("libx264"))
-
-    def test_logs_ffmpeg_error_output_when_encoding_fails(self):
-        import subprocess
-
-        recorder = EventRecorder(
-            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
-            SimpleNamespace(capture_fps=8, event_absence_seconds=3, event_max_seconds=25, ffmpeg_path="ffmpeg"),
-            object(), FakeExecutor(), None, "h264_nvenc",
-        )
-        failure = subprocess.CalledProcessError(1, ["ffmpeg"], stderr=b"No capable devices found")
-        with patch("surveillance.recorder.subprocess.run", side_effect=failure), \
-                self.assertLogs("surveillance.recorder", level="ERROR") as logs, \
-                self.assertRaises(subprocess.CalledProcessError):
-            recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
-        self.assertIn("No capable devices found", logs.output[0])
-
-    def test_falls_back_to_next_encoder_when_hardware_encoder_fails(self):
-        import subprocess
-
-        encoders = (
-            VideoEncoder("/usr/local/bin/ffmpeg", "h264_nvenc"),
-            VideoEncoder("/usr/bin/ffmpeg", "libx264"),
-        )
-        recorder = EventRecorder(
-            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
-            SimpleNamespace(capture_fps=8, event_absence_seconds=3, event_max_seconds=25, ffmpeg_path="ffmpeg"),
-            object(), FakeExecutor(), None, encoders,
-        )
-        failure = subprocess.CalledProcessError(171, ["ffmpeg"], stderr=b"Driver/library version mismatch")
-        with patch("surveillance.recorder.subprocess.run", side_effect=[failure, None]) as run, \
-                self.assertLogs("surveillance.recorder", level="WARNING"):
-            recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
-        fallback = run.call_args_list[1].args[0]
-        self.assertEqual(fallback[0], "/usr/bin/ffmpeg")
-        self.assertEqual(fallback[fallback.index("-c:v") + 1], "libx264")
-        self.assertNotIn("-vf", fallback)
-
-    def test_raises_when_every_encoder_fails(self):
-        import subprocess
-
-        encoders = (VideoEncoder("a", "h264_nvenc"), VideoEncoder("b", "libx264"))
-        recorder = EventRecorder(
-            CameraConfig("front", "Front Door", "192.0.2.10", "", "", "/main"),
-            SimpleNamespace(capture_fps=8, event_absence_seconds=3, event_max_seconds=25, ffmpeg_path="ffmpeg"),
-            object(), FakeExecutor(), None, encoders,
-        )
-        failure = subprocess.CalledProcessError(1, ["ffmpeg"], stderr=b"boom")
-        with patch("surveillance.recorder.subprocess.run", side_effect=failure) as run, \
-                self.assertLogs("surveillance.recorder", level="ERROR"), \
-                self.assertRaises(subprocess.CalledProcessError):
-            recorder._encode(Path("in.mp4"), Path("out.mp4"), None)
-        self.assertEqual(run.call_count, 2)
+    def test_persist_records_a_failure_when_no_video_is_buffered(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = FakeDatabase()
+            segments = FakeSegments(error=ClipUnavailableError("No buffered video."))
+            recorder = self.create_recorder(segments, database, Path(folder))
+            self.open_clip(recorder)
+            recorder.finish(108.0)
+            function, clip = recorder.executor.submissions[0]
+            with self.assertLogs("surveillance.recorder", level="ERROR"):
+                function(clip)
+            self.assertEqual(database.events, [])
+            self.assertEqual(recorder.clips_failed, 1)
+            self.assertEqual(recorder.last_failure, "No buffered video.")
+            self.assertEqual([p for p in Path(folder).rglob("*") if p.is_file()], [])
 
 
 if __name__ == "__main__":

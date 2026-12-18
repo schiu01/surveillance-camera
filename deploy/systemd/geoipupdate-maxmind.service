@@ -1,0 +1,11 @@
+[Unit]
+Description=Update MaxMind GeoLite2 databases for nginx GeoIP restriction
+Documentation=man:geoipupdate(1)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/geoipupdate -f /etc/GeoIP.conf
+# nginx reads the databases at start-up and reload.
+ExecStartPost=/bin/systemctl reload nginx

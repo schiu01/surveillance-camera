@@ -41,6 +41,38 @@ class ObjectDetectorTests(unittest.TestCase):
         ):
             return ObjectDetector("test-model.pt")
 
+    def make_engine_detector(self, models, cuda_available=True):
+        with (
+            patch("surveillance.detection.YOLO", side_effect=models) as yolo,
+            patch("surveillance.detection.torch.cuda.is_available", return_value=cuda_available),
+            patch("surveillance.detection.torch.cuda.current_device", return_value=0),
+            patch("surveillance.detection.torch.cuda.get_device_capability", return_value=(8, 7)),
+            patch("surveillance.detection.torch.cuda.get_arch_list", return_value=["sm_87"]),
+            patch("surveillance.detection.torch.cuda.get_device_name", return_value="Orin"),
+        ):
+            return ObjectDetector("models/yolov8n.engine"), yolo
+
+    def test_working_tensorrt_engine_is_warmed_up_and_kept(self):
+        engine = FakeModel()
+        detector, yolo = self.make_engine_detector([engine])
+
+        self.assertIs(detector.model, engine)
+        self.assertEqual(detector.model_path, "models/yolov8n.engine")
+        self.assertEqual(len(engine.calls), 1)
+        self.assertEqual(engine.calls[0]["device"], "cuda:0")
+        yolo.assert_called_once_with("models/yolov8n.engine")
+
+    def test_unusable_tensorrt_engine_falls_back_to_pt_model(self):
+        engine = FakeModel(RuntimeError("engine plan built for another TensorRT version"))
+        fallback = FakeModel()
+        with self.assertLogs("surveillance.detection", level="WARNING"):
+            detector, yolo = self.make_engine_detector([engine, fallback])
+
+        self.assertIs(detector.model, fallback)
+        self.assertEqual(detector.model_path, "models/yolov8n.pt")
+        self.assertEqual(yolo.call_args_list[-1].args, ("models/yolov8n.pt",))
+        self.assertEqual(detector.detect(np.zeros((32, 32, 3), dtype=np.uint8)), [])
+
     def test_selects_cpu_when_gpu_architecture_is_not_in_torch_build(self):
         model = FakeModel()
         with patch("surveillance.detection.YOLO", return_value=model), patch(

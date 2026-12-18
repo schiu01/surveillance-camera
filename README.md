@@ -111,9 +111,8 @@ motion detection or recording off.
 ## Requirements
 
 - Python 3.10+
-- FFmpeg installed with a working `libx264` or NVIDIA `h264_nvenc` encoder and
-  available on `PATH` (for browser-compatible H.264 event video; audio capture
-  also uses FFmpeg)
+- FFmpeg and ffprobe available on `PATH` (camera decoding, and event clips cut
+  from the camera's own stream without re-encoding)
 - RTSP access to each camera
 - A supported YOLO model file (the default `yolov8n.pt` is downloaded by
   Ultralytics the first time the application starts)
@@ -143,8 +142,8 @@ cp .env.example .env
 ```
 
 Keep only startup secrets and paths in `.env`: `FLASK_SECRET_KEY`, `APP_USERNAME`,
-`APP_PASSWORD`, and `SURVEILLANCE_STORAGE` (optionally `SURVEILLANCE_DATABASE`
-and `COOKIE_SECURE`). Use a long random Flask secret and a strong UI password.
+`APP_PASSWORD`, and `SURVEILLANCE_STORAGE` (optionally `SURVEILLANCE_DATABASE`,
+`COOKIE_SECURE`, and `CAMERA_HW_DECODE`; see [Video decoding](#video-decoding)). Use a long random Flask secret and a strong UI password.
 The application automatically reads `.env` from the project directory.
 
 On first startup, runtime settings and any legacy `CAMERAS_JSON` and detection
@@ -288,9 +287,9 @@ sudo install -o root -g root -m 0440 deploy/sudoers/surveillance-camera /etc/sud
 sudo visudo -cf /etc/sudoers.d/surveillance-camera
 ```
 
-On hosts that encode with NVIDIA NVENC, stop unattended-upgrades from updating
+On hosts that use an NVIDIA GPU, stop unattended-upgrades from updating
 the NVIDIA driver. A driver upgrade without a reboot leaves the old kernel
-module loaded, which breaks NVENC until the machine restarts. Upgrade these
+module loaded, which breaks CUDA until the machine restarts. Upgrade these
 packages by hand and reboot right after:
 
 ```sh
@@ -325,6 +324,30 @@ The unit runs as the `chius` account; update `User` and `Group` in the unit if
 the application files, `.env`, or data directory belong to a different account.
 Application logs are also written to the configured storage directory.
 
+## Video decoding
+
+Each camera's stream is decoded by its own FFmpeg process. FFmpeg drops frames down
+to the capture rate before they reach Python, and sends two copies of each kept
+frame: one at full resolution (live view, recordings, snapshots), and one at most
+1280 px wide for motion and object detection. Detection boxes are scaled back to
+full resolution.
+
+`CAMERA_HW_DECODE` in `.env` chooses where decoding happens:
+
+- `auto` (default): decode, drop frames, and scale on an NVIDIA GPU (NVDEC and
+  `scale_cuda`) when FFmpeg supports CUDA. Otherwise decode on the CPU. If GPU
+  decoding produces no frames but CPU decoding works, for example after a driver
+  upgrade without a reboot, the camera uses the CPU for 10 minutes and then tries
+  the GPU again.
+- `cpu`: always decode on the CPU.
+
+GPU decoding uses much less CPU, but it keeps the GPU out of its idle power
+state. On a GTX 1070 with two 4K/11 MP H.265 cameras, GPU decoding saved about
+0.55 CPU core but raised GPU power from about 11 W to about 37 W, so `cpu` used
+less power overall. Prefer `auto` when CPU time is the constraint, and `cpu` when
+power use is. The Health page shows which decoder each camera is using. Restart
+the application after changing the setting.
+
 ## Recording and audio behavior
 
 - Motion detection runs continuously; YOLO inference is only run when motion is
@@ -334,7 +357,7 @@ Application logs are also written to the configured storage directory.
   example, `sm_60` on an `sm_61` GPU). Unsupported GPUs use CPU inference; if a
   CUDA kernel-compatibility error still occurs, inference retries on CPU and
   remains on CPU for subsequent frames.
-- An event includes up to three seconds of in-memory pre-roll and continues
+- An event includes at least three seconds of pre-roll and continues
   recording only after a person, vehicle, or enabled animal is confirmed moving
   in its tracked bounding box. Movement elsewhere in the frame, such as
   wind-driven shadows, does not start a clip. Once recording starts, any
@@ -350,12 +373,35 @@ Application logs are also written to the configured storage directory.
   applying the configured direction, camera, and schedule rules.
 - The live monitor can stop and restart its browser stream without stopping
   camera capture, object detection, or event recording.
-- The event video retains the source frame dimensions. Detected boxes and labels
-  are drawn into recorded frames, the thumbnail, and the live view.
-- Event videos are finalized as H.264 MP4 for browser playback. Audio is read
-  from the same RTSP URL by FFmpeg and muxed into the event when
-  the camera provides audio. Disable audio from the Configuration page if it is
-  unavailable. OpenCV itself does not read audio; FFmpeg support is best-effort.
+- Event videos are cut from the camera's own stream without decoding or
+  re-encoding: a background FFmpeg per camera copies the RTSP stream into
+  two-second MPEG-TS segments under `SURVEILLANCE_STORAGE/.tmp/segments/`
+  (the last two minutes are kept), and a clip joins the segments that cover the
+  event into an MP4. Clips keep the camera's resolution, frame rate, and codec,
+  and cost almost no CPU. That buffer runs only while both recording and motion
+  detection are scheduled on, and holds one extra RTSP session per camera.
+- A clip starts at the camera keyframe at or before the pre-roll, so set the
+  camera's I-frame (keyframe) interval to about two seconds; a long interval
+  makes clips start well before the event. The Health page shows each camera's
+  interval.
+- Detection boxes are then drawn into each saved clip in the background: a
+  low-priority worker runs every frame through the object detector, draws the
+  boxes, re-encodes the clip as H.264 (which every browser plays) and replaces
+  the file. The Overview page shows "Processing video…" on a recording until
+  that finishes; it can be played meanwhile, without boxes. Annotated clips are
+  scaled to at most `RECORDING_OVERLAY_WIDTH` pixels wide (default 2560); set it
+  to `0` to keep the camera's original video without boxes. Unfinished clips
+  are picked up again after a restart, and the Health page shows the backlog.
+  On a Jetson Orin Nano a 10-second 4.5K clip takes about 13 seconds.
+- Rotation is stored as MP4 display rotation, which browsers apply (and which
+  the box overlay bakes in); the straighten setting is not applied to
+  recordings.
+- With the overlay off, H.265 (HEVC) cameras produce H.265 clips (tagged
+  `hvc1`), which play in Safari and Edge and in Chrome where hardware HEVC
+  decoding is available, but not in most Firefox versions.
+- The camera's audio track is included when the camera provides one (AAC is
+  copied; other audio is converted to AAC). Disable audio from the
+  Configuration page to leave it out.
 - OpenCV RTSP capture uses TCP by default to reduce packet loss and corrupted
   HEVC frames. HEVC decoder warnings can still indicate a camera/network stream
   issue; consider selecting H.264 in the camera/NVR if the feed continues to
@@ -368,7 +414,7 @@ Application logs are also written to the configured storage directory.
   response status and duration, plus camera connect/reconnect and periodic
   capture-health messages. Query strings and camera credentials are not logged.
   Nginx access logs remain separate and need their own rotation configuration.
-- Inference, camera capture, audio reading, and event finalization run
+- Inference, camera capture, stream buffering, and event finalization run
   asynchronously from web request handlers.
 
 The Overview page reports the current resident memory used by its application
