@@ -20,7 +20,7 @@ def option(command, name):
 
 class SegmentCommandTests(unittest.TestCase):
     def test_copies_video_and_audio_into_keyframe_aligned_segments(self):
-        command = build_segment_command("ffmpeg", "rtsp://cam/main", HEVC_AAC, True, Path("/b/s_%06d.ts"))
+        command = build_segment_command("ffmpeg", ["-i", "camera.ffconcat"], HEVC_AAC, True, Path("/b/s_%06d.ts"))
         self.assertEqual(option(command, "-c"), "copy")
         self.assertEqual(option(command, "-bsf:v"), "hevc_mp4toannexb")
         self.assertEqual(option(command, "-f"), "segment")
@@ -29,11 +29,11 @@ class SegmentCommandTests(unittest.TestCase):
         self.assertEqual(command[-1], "/b/s_%06d.ts")
 
     def test_leaves_audio_out_when_disabled(self):
-        command = build_segment_command("ffmpeg", "rtsp://cam/main", HEVC_AAC, False, Path("s.ts"))
+        command = build_segment_command("ffmpeg", ["-i", "camera.ffconcat"], HEVC_AAC, False, Path("s.ts"))
         self.assertNotIn("0:a:0", command)
 
     def test_uses_the_h264_filter_for_h264_cameras(self):
-        command = build_segment_command("ffmpeg", "rtsp://cam/main", H264_ALAW, True, Path("s.ts"))
+        command = build_segment_command("ffmpeg", ["-i", "camera.ffconcat"], H264_ALAW, True, Path("s.ts"))
         self.assertEqual(option(command, "-bsf:v"), "h264_mp4toannexb")
 
 

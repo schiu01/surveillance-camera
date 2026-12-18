@@ -48,7 +48,7 @@ class Y4MReaderTests(unittest.TestCase):
 
 class BuildCommandTests(unittest.TestCase):
     def test_cuda_pipeline_decodes_drops_and_scales_on_the_gpu(self):
-        command = build_command("ffmpeg", "rtsp://cam/stream", 8.0, 5, use_cuda=True)
+        command = build_command("ffmpeg", ["-i", "camera.ffconcat"], 8.0, 5, use_cuda=True)
         graph = command[command.index("-filter_complex") + 1]
         self.assertIn("-hwaccel", command)
         self.assertTrue(graph.startswith("[0:v]fps=8,"))
@@ -56,7 +56,7 @@ class BuildCommandTests(unittest.TestCase):
         self.assertEqual(command[-1], "pipe:5")
 
     def test_cpu_pipeline_has_no_cuda(self):
-        command = build_command("ffmpeg", "rtsp://cam/stream", 5.0, 5, use_cuda=False)
+        command = build_command("ffmpeg", ["-i", "camera.ffconcat"], 5.0, 5, use_cuda=False)
         self.assertNotIn("-hwaccel", command)
         self.assertNotIn("cuda", " ".join(command))
 

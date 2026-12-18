@@ -11,7 +11,6 @@ same clock the capture loop stamps detection frames with.
 """
 
 import logging
-import re
 import shutil
 import subprocess
 import threading
@@ -19,6 +18,9 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+
+from .rtsp_input import redact as _redact
+from .rtsp_input import rtsp_input
 
 LOGGER = logging.getLogger(__name__)
 
@@ -34,7 +36,6 @@ CLIP_SETTLE_SECONDS = 1.0
 # Keyframes further apart than this make clips start well before the event.
 LONG_KEYFRAME_INTERVAL_SECONDS = 4.0
 _ANNEXB_FILTERS = {"h264": "h264_mp4toannexb", "hevc": "hevc_mp4toannexb"}
-_URL_CREDENTIALS = re.compile(r"(\w+://)[^/@\s]*@")
 
 
 class ClipUnavailableError(RuntimeError):
@@ -67,14 +68,15 @@ def ffprobe_path(ffmpeg_path: str) -> str:
 
 
 def probe_stream(ffmpeg_path: str, url: str, timeout: float = 30.0) -> StreamInfo:
-    completed = subprocess.run(
-        [
-            ffprobe_path(ffmpeg_path), "-v", "error", "-rtsp_transport", "tcp",
-            "-timeout", str(RTSP_IO_TIMEOUT_MICROSECONDS),
-            "-show_entries", "stream=codec_type,codec_name,width,height", "-of", "compact=p=0", url,
-        ],
-        capture_output=True, text=True, timeout=timeout,
-    )
+    # The URL goes in a private file so the password is not in ffprobe's arguments.
+    with rtsp_input(url, RTSP_IO_TIMEOUT_MICROSECONDS) as camera:
+        completed = subprocess.run(
+            [
+                ffprobe_path(ffmpeg_path), "-v", "error", *camera.args,
+                "-show_entries", "stream=codec_type,codec_name,width,height", "-of", "compact=p=0",
+            ],
+            capture_output=True, text=True, timeout=timeout,
+        )
     video = audio = None
     for line in completed.stdout.splitlines():
         fields = dict(item.split("=", 1) for item in line.split("|") if "=" in item)
@@ -97,17 +99,13 @@ def probe_stream(ffmpeg_path: str, url: str, timeout: float = 30.0) -> StreamInf
     )
 
 
-def _redact(text: str, url: str) -> str:
-    return _URL_CREDENTIALS.sub(r"\1***@", text.replace(url, "<camera>"))
-
-
 def build_segment_command(
-    ffmpeg_path: str, url: str, info: StreamInfo, include_audio: bool, pattern: Path,
+    ffmpeg_path: str, input_args: list[str], info: StreamInfo, include_audio: bool, pattern: Path,
 ) -> list[str]:
+    """``input_args`` opens the camera; see :func:`surveillance.rtsp_input.rtsp_input`."""
     command = [
         ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-rtsp_transport", "tcp", "-timeout", str(RTSP_IO_TIMEOUT_MICROSECONDS),
-        "-i", url, "-map", "0:v:0",
+        *input_args, "-map", "0:v:0",
     ]
     if include_audio and info.audio_codec:
         command.extend(["-map", "0:a:0"])
@@ -231,13 +229,18 @@ class SegmentBuffer:
             )
         self._session += 1
         prefix = f"s{self._session:04d}_"
-        command = build_segment_command(
-            self.ffmpeg_path, self.url, self.info, self.include_audio,
-            self.directory / f"{prefix}%06d.ts",
-        )
-        process = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        )
+        # The URL goes in a private file so the password is not in FFmpeg's arguments.
+        with rtsp_input(self.url, RTSP_IO_TIMEOUT_MICROSECONDS) as camera:
+            command = build_segment_command(
+                self.ffmpeg_path, camera.args, self.info, self.include_audio,
+                self.directory / f"{prefix}%06d.ts",
+            )
+            process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+            self._watch_session(process, prefix)
+
+    def _watch_session(self, process: subprocess.Popen, prefix: str) -> None:
         self._process = process
         threading.Thread(target=self._drain_errors, args=(process,), daemon=True).start()
         seen: set[str] = set()

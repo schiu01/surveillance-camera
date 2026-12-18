@@ -14,7 +14,6 @@ the YUV→BGR conversion of the kept frames runs on the CPU.
 import fcntl
 import logging
 import os
-import re
 import subprocess
 import threading
 from collections import deque
@@ -24,6 +23,8 @@ from typing import BinaryIO
 import cv2
 import numpy as np
 
+from .rtsp_input import PrivateRtspInput, redact, rtsp_input
+
 LOGGER = logging.getLogger(__name__)
 
 ANALYSIS_MAX_WIDTH = 1280
@@ -32,7 +33,6 @@ _PIPE_SIZE = 1 << 20
 _F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)
 # Lines FFmpeg prints for every damaged/undecodable packet until the first keyframe; they are
 # expected after (re)connecting and would otherwise hide the line that explains a failure.
-_URL_CREDENTIALS = re.compile(r"(\w+://)[^/@\s]*@")
 _NOISE = (
     "undecodable NALU", "First slice in a frame missing", "Could not find ref with POC",
     "Error constructing the frame RPS", "Last message repeated", "Broken pipe",
@@ -61,8 +61,9 @@ def cuda_decoding_available(ffmpeg_path: str) -> bool:
 
 
 def build_command(
-    ffmpeg_path: str, url: str, fps: float, analysis_fd: int, use_cuda: bool,
+    ffmpeg_path: str, input_args: list[str], fps: float, analysis_fd: int, use_cuda: bool,
 ) -> list[str]:
+    """``input_args`` opens the camera; see :func:`surveillance.rtsp_input.rtsp_input`."""
     width = f"w='min({ANALYSIS_MAX_WIDTH},iw)':h=-2"
     if use_cuda:
         graph = (
@@ -79,8 +80,7 @@ def build_command(
         decode = []
     return [
         ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-rtsp_transport", "tcp", "-timeout", str(RTSP_IO_TIMEOUT_MICROSECONDS),
-        *decode, "-i", url, "-an", "-sn", "-dn",
+        *decode, *input_args, "-an", "-sn", "-dn",
         "-filter_complex", graph,
         "-map", "[full]", "-f", "yuv4mpegpipe", "pipe:1",
         "-map", "[analysis]", "-f", "yuv4mpegpipe", f"pipe:{analysis_fd}",
@@ -133,6 +133,7 @@ class FFmpegFrameSource:
         self.fps = fps
         self.use_cuda = use_cuda
         self.process: subprocess.Popen | None = None
+        self._input: PrivateRtspInput | None = None
         self._analysis_stream: BinaryIO | None = None
         self._full: _Y4MReader | None = None
         self._analysis: _Y4MReader | None = None
@@ -156,13 +157,16 @@ class FFmpegFrameSource:
             with self._lock:
                 if self._closed:
                     raise FrameSourceError("The frame source was closed.")
+                # The URL goes in a private file so the password is not in FFmpeg's arguments.
+                self._input = rtsp_input(self.url, RTSP_IO_TIMEOUT_MICROSECONDS)
                 self.process = subprocess.Popen(
-                    build_command(self.ffmpeg_path, self.url, self.fps, write_fd, self.use_cuda),
+                    build_command(self.ffmpeg_path, self._input.args, self.fps, write_fd, self.use_cuda),
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     pass_fds=(write_fd,), bufsize=_PIPE_SIZE,
                 )
         except BaseException:
             os.close(read_fd)
+            self._remove_input()
             raise
         finally:
             os.close(write_fd)
@@ -206,6 +210,7 @@ class FFmpegFrameSource:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
+        self._remove_input()
         for stream in (
             self._analysis_stream,
             process.stdout if process else None,
@@ -215,6 +220,12 @@ class FFmpegFrameSource:
                     stream.close()
                 except (OSError, ValueError):
                     pass
+
+    def _remove_input(self) -> None:
+        with self._lock:
+            private_input, self._input = self._input, None
+        if private_input is not None:
+            private_input.close()
 
     def _explain(self, message: str) -> str:
         detail = self._errors[-1] if self._errors else ""
@@ -226,7 +237,7 @@ class FFmpegFrameSource:
                 line = raw.decode("utf-8", "replace").strip()
                 if line and not any(noise in line for noise in _NOISE):
                     # Never keep the URL: it carries the camera's credentials.
-                    line = _URL_CREDENTIALS.sub(r"\1***@", line.replace(self.url, "<camera>"))
+                    line = redact(line, self.url)
                     self._errors.append(line[:300])
         except (OSError, ValueError):
             pass
