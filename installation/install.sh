@@ -5,6 +5,8 @@ APP_ROOT="/opt/surveillance_camera"
 SERVICE_NAME="surveillance-camera"
 BRIDGE_SERVICE_NAME="surveillance-camera-whatsapp-bridge"
 SOURCE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=installation/service-user.sh
+. "${SOURCE_ROOT}/installation/service-user.sh"
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -38,11 +40,15 @@ if ! command -v apt-get >/dev/null 2>&1; then
     fail "apt-get is required."
 fi
 
-SERVICE_USER="${WATCHTOWER_SERVICE_USER:-surveillance}"
-read -r -p "Linux service account [${SERVICE_USER}]: " input
+# A dedicated account that owns nothing but the application's data. Use one that no
+# person logs in with: anyone who breaks into the application gets its rights.
+SERVICE_USER="${WATCHTOWER_SERVICE_USER:-${WATCHTOWER_DEFAULT_USER}}"
+read -r -p "Dedicated Linux service account [${SERVICE_USER}]: " input
 SERVICE_USER="${input:-${SERVICE_USER}}"
-[[ "${SERVICE_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "Invalid Linux username."
-[[ "${SERVICE_USER}" != "root" ]] || fail "The application must not run as root."
+valid_service_user "${SERVICE_USER}" || fail "Invalid Linux username (and the application must not run as root)."
+if id "${SERVICE_USER}" >/dev/null 2>&1 && id -nG "${SERVICE_USER}" | grep -qwE "sudo|wheel|admin"; then
+    fail "${SERVICE_USER} can use sudo; choose an account dedicated to this application."
+fi
 
 STORAGE_DIR="${WATCHTOWER_STORAGE_DIR:-${APP_ROOT}/data}"
 read -r -p "Recording and database directory [${STORAGE_DIR}]: " input
@@ -123,15 +129,11 @@ rsync -a \
     --exclude='/.pytest_cache/' \
     "${SOURCE_ROOT}/" "${APP_ROOT}/"
 
-if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
-    useradd --system --user-group --home-dir "${APP_ROOT}" --no-create-home \
-        --shell /usr/sbin/nologin "${SERVICE_USER}"
-fi
-if ! getent group "${SERVICE_USER}" >/dev/null 2>&1; then
-    groupadd --system "${SERVICE_USER}"
-fi
+ensure_service_user "${SERVICE_USER}"
 
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${APP_ROOT}"
+# root owns the code, so a compromised application cannot change what runs next time;
+# the service account owns only its data.
+chown -R root:root "${APP_ROOT}"
 install -d -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 0700 "${STORAGE_DIR}"
 
 python3 -m venv "${APP_ROOT}/venv"
@@ -142,6 +144,7 @@ INSTALL_SECRET_KEY="$("${APP_ROOT}/venv/bin/python" -c 'import secrets; print(se
 export INSTALL_SECRET_KEY INSTALL_STORAGE_DIR="${STORAGE_DIR}"
 export INSTALL_APP_USERNAME="${APP_USERNAME}"
 export INSTALL_APP_PASSWORD="${APP_PASSWORD}"
+export INSTALL_SERVICE_USER="${SERVICE_USER}"
 "${APP_ROOT}/venv/bin/python" - <<'PY'
 import os
 from pathlib import Path
@@ -154,44 +157,26 @@ entries = {
     "APP_PASSWORD": os.environ["INSTALL_APP_PASSWORD"],
     "SURVEILLANCE_STORAGE": os.environ["INSTALL_STORAGE_DIR"],
     "COOKIE_SECURE": "0",
+    "WATCHTOWER_SERVICE_USER": os.environ["INSTALL_SERVICE_USER"],
 }
 for key, value in entries.items():
     set_key(str(env_path), key, value, quote_mode="always")
 PY
-chmod 0600 "${APP_ROOT}/.env"
-chown "${SERVICE_USER}:${SERVICE_USER}" "${APP_ROOT}/.env"
-unset INSTALL_APP_USERNAME INSTALL_APP_PASSWORD INSTALL_SECRET_KEY INSTALL_STORAGE_DIR
+# Readable by the application, changeable only by root.
+chown "root:${SERVICE_USER}" "${APP_ROOT}/.env"
+chmod 0640 "${APP_ROOT}/.env"
+unset INSTALL_APP_USERNAME INSTALL_APP_PASSWORD INSTALL_SECRET_KEY INSTALL_STORAGE_DIR INSTALL_SERVICE_USER
 unset APP_USERNAME APP_PASSWORD APP_PASSWORD_CONFIRM
 
-for unit in surveillance-camera.service surveillance-camera-restart.service; do
-    sed \
-        -e "s/^User=chius$/User=${SERVICE_USER}/" \
-        -e "s/^Group=chius$/Group=${SERVICE_USER}/" \
-        "${APP_ROOT}/deploy/systemd/${unit}" \
-        > "/etc/systemd/system/${unit}"
-done
-
 if [[ "${INSTALL_WHATSAPP}" -eq 1 ]]; then
-    sed \
-        -e "s/^User=chius$/User=${SERVICE_USER}/" \
-        -e "s/^Group=chius$/Group=${SERVICE_USER}/" \
-        "${APP_ROOT}/deploy/systemd/surveillance-camera-whatsapp-bridge.service" \
-        > "/etc/systemd/system/${BRIDGE_SERVICE_NAME}.service"
     (
         cd "${APP_ROOT}/whatsapp-bridge"
         npm ci --omit=dev
     )
 fi
 
-printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block surveillance-camera-restart.service\n' \
-    "${SERVICE_USER}" > /etc/sudoers.d/surveillance-camera
-chmod 0440 /etc/sudoers.d/surveillance-camera
-visudo -cf /etc/sudoers.d/surveillance-camera
-
-sed "s/ chius / ${SERVICE_USER} /" \
-    "${APP_ROOT}/deploy/cron/surveillance-analytics" \
-    > /etc/cron.d/surveillance-analytics
-chmod 0644 /etc/cron.d/surveillance-analytics
+# systemd units, the restart-only sudoers rule and the nightly report, for this account.
+install_service_files "${SERVICE_USER}" "${INSTALL_WHATSAPP}"
 
 cat > /etc/nginx/sites-available/surveillance-camera <<'NGINX'
 server {

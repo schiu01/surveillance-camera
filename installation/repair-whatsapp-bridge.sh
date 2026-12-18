@@ -4,6 +4,8 @@ set -Eeuo pipefail
 APP_ROOT="/opt/surveillance_camera"
 BRIDGE_DIR="${APP_ROOT}/whatsapp-bridge"
 SERVICE_NAME="surveillance-camera-whatsapp-bridge.service"
+# shellcheck source=installation/service-user.sh
+. "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/service-user.sh"
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
@@ -18,8 +20,8 @@ fi
 command -v apt-get >/dev/null 2>&1 || fail "apt-get is required."
 command -v runuser >/dev/null 2>&1 || fail "runuser is required."
 
-SERVICE_USER="$(systemctl show "${SERVICE_NAME}" -p User --value)"
-[[ -n "${SERVICE_USER}" ]] || fail "The WhatsApp bridge service is not installed."
+[[ -n "$(systemctl show "${SERVICE_NAME}" -p FragmentPath --value)" ]] || fail "The WhatsApp bridge service is not installed."
+SERVICE_USER="$(resolve_service_user)" || exit 1
 id "${SERVICE_USER}" >/dev/null 2>&1 || fail "Service account ${SERVICE_USER} does not exist."
 
 systemctl stop "${SERVICE_NAME}"
@@ -41,20 +43,20 @@ apt-get install -y nodejs
 NODE_MAJOR="$(node --version | sed -E 's/^v([0-9]+).*/\1/')"
 [[ "${NODE_MAJOR}" -ge 20 ]] || fail "Node.js 20 or newer is required; found $(node --version)."
 
-runuser -u "${SERVICE_USER}" -- bash -c \
-    'cd "$1" && npm ci --omit=dev' _ "${BRIDGE_DIR}"
+# Installed as the owner of the code (root), not as the service account, which must not
+# be able to change the code it runs.
+(
+    cd "${BRIDGE_DIR}"
+    npm ci --omit=dev
+)
 
 (
     cd "${BRIDGE_DIR}"
     node --input-type=module -e 'await import("@whiskeysockets/baileys")'
 )
 
-sed \
-    -e "s/^User=chius$/User=${SERVICE_USER}/" \
-    -e "s/^Group=chius$/Group=${SERVICE_USER}/" \
-    "${APP_ROOT}/deploy/systemd/surveillance-camera-whatsapp-bridge.service" \
-    > "/etc/systemd/system/${SERVICE_NAME}"
-chmod 0644 "/etc/systemd/system/${SERVICE_NAME}"
+render_template "${APP_ROOT}/deploy/systemd/surveillance-camera-whatsapp-bridge.service" \
+    "/etc/systemd/system/${SERVICE_NAME}" "${SERVICE_USER}"
 
 systemctl daemon-reload
 systemctl reset-failed "${SERVICE_NAME}"

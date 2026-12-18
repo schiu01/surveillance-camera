@@ -1,1 +1,1 @@
-chius ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block surveillance-camera-restart.service
+@SERVICE_USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block surveillance-camera-restart.service

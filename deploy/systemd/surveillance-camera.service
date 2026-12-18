@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=chius
-Group=chius
+User=@SERVICE_USER@
+Group=@SERVICE_USER@
 WorkingDirectory=/opt/surveillance_camera
 ExecStart=/opt/surveillance_camera/scripts/start-surveillance.sh
 Restart=on-failure
@@ -14,6 +14,21 @@ RestartSec=10
 KillMode=control-group
 TimeoutStopSec=5
 UMask=0077
+# Hardening. NoNewPrivileges is left off: the app restarts itself with sudo (see
+# deploy/sudoers). The account itself must not own the application code.
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 Environment=PYTHONUNBUFFERED=1
 StandardOutput=journal
 StandardError=journal

@@ -4,8 +4,8 @@
 #   1. GeoIP restriction: only Canada, this machine and the local network reach the
 #      sites (Let's Encrypt challenges stay open). Replaces the old, unused and
 #      inverted $allowed_country map.
-#   2. HTTPS for www.infinite-grids.com, which served the surveillance app (and its
-#      login) over plain HTTP.
+#   2. HTTPS for the site given with --domain, if it serves the surveillance app (and
+#      its login) over plain HTTP.
 #   3. Automatic MaxMind GeoLite2 updates (twice a week), so the country lookups
 #      do not go stale.
 #   4. Optionally, restart the surveillance app to load its latest code.
@@ -15,7 +15,9 @@
 #
 # Options:
 #   --skip-geo           do not install the GeoIP restriction
-#   --skip-certbot       do not request a certificate for www.infinite-grids.com
+#   --domain NAME        request a certificate for NAME (also CERT_DOMAIN=NAME);
+#                        without it the certificate step is skipped
+#   --skip-certbot       do not request a certificate
 #   --skip-geoipupdate   do not set up GeoLite2 database updates
 #   --restart-app        restart the surveillance app at the end
 #   -h, --help           show this help
@@ -32,12 +34,19 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NGINX_DIR="${NGINX_DIR:-/etc/nginx}"   # overridable for testing
 EDITOR_SCRIPT="${REPO_DIR}/deploy/nginx/nginx_geo_edit.py"
-CERT_DOMAIN=www.infinite-grids.com
+CERT_DOMAIN="${CERT_DOMAIN:-}"
 MAXMIND_DIR=/var/maxmind
 GEOIP_CONF=/etc/GeoIP.conf
 
 do_geo=1 do_certbot=1 do_geoipupdate=1 do_restart=0
-for argument in "$@"; do
+arguments=("$@")
+for index in "${!arguments[@]}"; do
+    argument="${arguments[${index}]}"
+    if [ "${argument}" = "--domain" ]; then
+        CERT_DOMAIN="${arguments[$((index + 1))]:-}"
+        continue
+    fi
+    [ "${index}" -gt 0 ] && [ "${arguments[$((index - 1))]}" = "--domain" ] && continue
     case "${argument}" in
         --skip-geo) do_geo=0 ;;
         --skip-certbot) do_certbot=0 ;;
@@ -115,7 +124,11 @@ if [ "${do_geo}" -eq 1 ]; then
 fi
 
 # 2. HTTPS for the surveillance site -------------------------------------------------------
-if [ "${do_certbot}" -eq 1 ]; then
+if [ "${do_certbot}" -eq 1 ] && [ -z "${CERT_DOMAIN}" ]; then
+    step "HTTPS"
+    info "No --domain given; skipping the certificate step."
+elif [ "${do_certbot}" -eq 1 ]; then
+    [[ "${CERT_DOMAIN}" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "Invalid --domain: ${CERT_DOMAIN}" >&2; exit 2; }
     step "HTTPS for ${CERT_DOMAIN}"
     if ! command -v certbot >/dev/null; then
         warn "certbot is not installed; skipping (apt install certbot python3-certbot-nginx)."

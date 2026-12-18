@@ -21,8 +21,8 @@ sudo --preserve-env=MAXMIND_ACCOUNT_ID,MAXMIND_LICENSE_KEY scripts/deploy-nginx-
    removes the old unused `$allowed_country` map from `nginx.conf`, and adds
    `include snippets/geo-block.conf;` to every server block with a real
    `server_name` (using `nginx_geo_edit.py`).
-3. Gets a Let's Encrypt certificate for `www.infinite-grids.com` (the surveillance
-   app) with an HTTP to HTTPS redirect.
+3. With `--domain NAME`, gets a Let's Encrypt certificate for the site that serves
+   the surveillance app, with an HTTP to HTTPS redirect.
 4. Installs `geoipupdate`, writes `/etc/GeoIP.conf` (mode 0600) and enables
    `geoipupdate-maxmind.timer`, which refreshes the GeoLite2 databases on Tuesdays
    and Fridays and reloads nginx. Needs a free MaxMind account; without the

@@ -174,3 +174,21 @@ def _parse_bool(value: object) -> bool:
     if isinstance(value, str) and value.lower() in {"true", "false"}:
         return value.lower() == "true"
     raise ValueError("Expected a boolean setting.")
+
+
+# Example values that have been published; a key equal to one of them signs nothing.
+PUBLISHED_SECRET_KEYS = {"replace-with-a-long-random-secret", "change-me", "changeme", "secret"}
+MIN_SECRET_KEY_LENGTH = 32
+PUBLISHED_PASSWORDS = {"replace-with-a-strong-password"}
+
+
+def check_secret_key(secret_key: str) -> None:
+    """Refuse a session-signing key that someone else could know or guess.
+
+    Whoever knows the key can sign a session cookie and be signed in without a password.
+    """
+    if secret_key.strip().lower() in PUBLISHED_SECRET_KEYS or len(secret_key) < MIN_SECRET_KEY_LENGTH:
+        raise RuntimeError(
+            f"FLASK_SECRET_KEY must be a private random value of at least {MIN_SECRET_KEY_LENGTH} "
+            "characters. Generate one with: python3 -c 'import secrets; print(secrets.token_urlsafe(48))'"
+        )

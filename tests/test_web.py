@@ -9,7 +9,8 @@ from flask import Flask
 
 from surveillance.config import Settings
 from surveillance.database import EventDatabase
-from surveillance.web import web
+from surveillance import web as web_module
+from surveillance.web import LoginThrottle, web
 
 
 def local_datetime(timestamp: str | datetime) -> datetime:
@@ -90,9 +91,82 @@ class WebRouteTests(unittest.TestCase):
         self.app.extensions["surveillance_service"] = FakeService()
         self.app.register_blueprint(web)
         self.client = self.app.test_client()
+        throttle = patch.object(web_module, "login_throttle", LoginThrottle())
+        throttle.start()
+        self.addCleanup(throttle.stop)
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def failed_login(self, address="203.0.113.5"):
+        return self.client.post(
+            "/surveillance-camera/login", data={"username": "admin", "password": "wrong"},
+            headers={"X-Real-IP": address},
+        )
+
+    def test_repeated_failed_logins_are_refused_for_that_address_only(self):
+        for _ in range(web_module.LOGIN_MAX_FAILURES):
+            self.assertEqual(self.failed_login().status_code, 401)
+        refused = self.client.post(
+            "/surveillance-camera/login", data={"username": "admin", "password": "pässword"},
+            headers={"X-Real-IP": "203.0.113.5"},
+        )
+        self.assertEqual(refused.status_code, 429)  # even the right password, for now
+        self.assertGreater(int(refused.headers["Retry-After"]), 0)
+        other = self.client.post(
+            "/surveillance-camera/login", data={"username": "admin", "password": "pässword"},
+            headers={"X-Real-IP": "203.0.113.6"},
+        )
+        self.assertEqual(other.status_code, 302)
+
+    def test_forwarded_address_is_trusted_only_from_the_local_proxy(self):
+        for index in range(web_module.LOGIN_MAX_FAILURES):
+            # A client reaching the app directly cannot spread failures over fake addresses.
+            self.client.post(
+                "/surveillance-camera/login", data={"username": "admin", "password": "wrong"},
+                headers={"X-Real-IP": f"198.51.100.{index}"},
+                environ_base={"REMOTE_ADDR": "192.0.2.99"},
+            )
+        response = self.client.post(
+            "/surveillance-camera/login", data={"username": "admin", "password": "pässword"},
+            environ_base={"REMOTE_ADDR": "192.0.2.99"},
+        )
+        self.assertEqual(response.status_code, 429)
+
+    def configuration_payload(self, **settings):
+        values = {
+            "model_path": "yolov8n.pt", "yolo_confidence": 0.75, "capture_fps": 8,
+            "inference_interval": 0.5, "motion_threshold": 0.015, "event_max_seconds": 25,
+            "event_absence_seconds": 3, "audio_enabled": True, "ffmpeg_path": "ffmpeg",
+        }
+        values.update(settings)
+        return {"settings": values, "cameras": [{
+            "id": "front", "name": "Front Door", "host": "192.0.2.10", "port": 554,
+            "username": "camera-user", "password": "", "path": "/stream",
+        }]}
+
+    def test_configuration_cannot_point_ffmpeg_or_the_model_at_other_files(self):
+        self.login()
+        for settings in (
+            {"ffmpeg_path": "/bin/sh"},
+            {"ffmpeg_path": "python3"},
+            {"model_path": "/etc/passwd.pt"},
+            {"model_path": "../outside.pt"},
+            {"model_path": str(self.storage / "evil.pt")},
+            {"model_path": "notes.txt"},
+        ):
+            with self.subTest(settings):
+                response = self.client.put(
+                    "/surveillance-camera/api/configuration",
+                    json=self.configuration_payload(**settings),
+                    headers={"X-CSRF-Token": "test-csrf"},
+                )
+                self.assertEqual(response.status_code, 400)
+        unchanged = self.client.put(
+            "/surveillance-camera/api/configuration", json=self.configuration_payload(),
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+        self.assertEqual(unchanged.status_code, 200)
 
     def test_api_requires_login_and_login_accepts_unicode_password(self):
         self.assertEqual(self.client.get("/surveillance-camera/api/dates").status_code, 401)
@@ -151,7 +225,7 @@ class WebRouteTests(unittest.TestCase):
 
         payload = {
             "settings": {
-                "model_path": "models/custom.pt",
+                "model_path": "yolov8s.pt",
                 "yolo_confidence": 0.8,
                 "capture_fps": 10,
                 "inference_interval": 0.4,
@@ -184,7 +258,7 @@ class WebRouteTests(unittest.TestCase):
         self.assertEqual(saved.status_code, 200)
         self.assertTrue(saved.json["restart_required"])
         stored = self.database.load_configuration()
-        self.assertEqual(stored["settings"]["model_path"], "models/custom.pt")
+        self.assertEqual(stored["settings"]["model_path"], "yolov8s.pt")
         self.assertEqual(stored["settings"]["event_absence_seconds"], 4)
         self.assertEqual(stored["settings"]["audio_enabled"], False)
         self.assertEqual(stored["cameras"][0]["name"], "Entry Camera")

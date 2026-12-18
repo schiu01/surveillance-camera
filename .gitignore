@@ -15,3 +15,6 @@ venv/
 # Local backups (may hold secrets or device-specific builds)
 *.bak-*
 .env.bak*
+
+# Build output of installation/package.sh
+installation/*.tar.gz

@@ -2,7 +2,9 @@ import hmac
 import logging
 import math
 import re
+import os
 import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -38,6 +40,68 @@ from surveillance.time_utils import server_timezone_name
 
 LOGGER = logging.getLogger(__name__)
 APP_PREFIX = "/surveillance-camera"
+APP_ROOT = Path(__file__).resolve().parent.parent
+MODEL_SUFFIXES = {".pt", ".engine", ".onnx"}
+_FFMPEG_NAME = re.compile(r"ffmpeg(-[A-Za-z0-9._]+)?")
+_OFFICIAL_MODEL_NAME = re.compile(r"yolo[a-z0-9.-]*\.pt")
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+
+
+class LoginThrottle:
+    """Refuse logins from an address after too many recent failures.
+
+    Counts per client address in memory (the app runs one worker process). Requests come
+    through nginx, so the address is nginx's X-Real-IP when the direct peer is loopback.
+    """
+
+    def __init__(self, max_failures: int = LOGIN_MAX_FAILURES, window: float = LOGIN_WINDOW_SECONDS):
+        self.max_failures = max_failures
+        self.window = window
+        self._failures: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, address: str, now: float) -> list[float]:
+        recent = [moment for moment in self._failures.get(address, []) if now - moment < self.window]
+        if recent:
+            self._failures[address] = recent
+        else:
+            self._failures.pop(address, None)
+        return recent
+
+    def retry_after(self, address: str, now: float | None = None) -> int:
+        """Seconds until the address may try again; 0 when it may try now."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            recent = self._recent(address, now)
+            if len(recent) < self.max_failures:
+                return 0
+            return max(1, math.ceil(recent[-self.max_failures] + self.window - now))
+
+    def failed(self, address: str, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            recent = self._recent(address, now)
+            recent.append(now)
+            self._failures[address] = recent
+            if len(self._failures) > 10000:  # bound memory under a spray of addresses
+                self._failures.pop(next(iter(self._failures)))
+
+    def succeeded(self, address: str) -> None:
+        with self._lock:
+            self._failures.pop(address, None)
+
+
+login_throttle = LoginThrottle()
+
+
+def _client_address() -> str:
+    peer = request.remote_addr or ""
+    if peer in {"127.0.0.1", "::1"}:
+        forwarded = request.headers.get("X-Real-IP", "").strip()
+        if forwarded:
+            return forwarded
+    return peer
 web = Blueprint("web", __name__, url_prefix=APP_PREFIX)
 MAX_STITCHED_CAMERAS = 16
 
@@ -165,9 +229,23 @@ def log_request(response):
 def login():
     settings = _settings()
     if request.method == "POST":
+        address = _client_address()
+        wait = login_throttle.retry_after(address)
+        if wait:
+            LOGGER.warning("Login refused after repeated failures address=%s retry_after=%s", address, wait)
+            response = current_app.make_response((
+                render_template("login.html", error="Too many failed sign-in attempts. Try again later."),
+                429,
+            ))
+            response.headers["Retry-After"] = str(wait)
+            return response
         username = request.form.get("username", "")
         password = request.form.get("password", "")
-        if hmac.compare_digest(username.encode("utf-8"), settings.app_username.encode("utf-8")) and hmac.compare_digest(password.encode("utf-8"), settings.app_password.encode("utf-8")):
+        # Compare both, always, so timing does not reveal whether the username was right.
+        username_ok = hmac.compare_digest(username.encode("utf-8"), settings.app_username.encode("utf-8"))
+        password_ok = hmac.compare_digest(password.encode("utf-8"), settings.app_password.encode("utf-8"))
+        if username_ok and password_ok:
+            login_throttle.succeeded(address)
             session.clear()
             session["authenticated"] = True
             session["csrf_token"] = secrets.token_urlsafe(32)
@@ -186,6 +264,8 @@ def login():
             ):
                 return redirect(destination)
             return redirect(url_for("web.index"))
+        login_throttle.failed(address)
+        LOGGER.warning("Failed login address=%s", address)
         return render_template("login.html", error="Invalid username or password."), 401
     return render_template("login.html", error=None)
 
@@ -458,6 +538,38 @@ def _require_csrf_token() -> None:
     supplied = request.headers.get("X-CSRF-Token", "")
     if not expected or not hmac.compare_digest(expected, supplied):
         abort(403, description="A valid CSRF token is required.")
+
+
+def validate_ffmpeg_path(value: str) -> None:
+    """A new FFmpeg setting must name an installed FFmpeg program, nothing else.
+
+    The application runs this program, so the setting must not become a way for a
+    signed-in browser to run any program on the server.
+    """
+    resolved = shutil.which(value)
+    if resolved is None:
+        raise ValueError(f"FFmpeg executable {value!r} was not found.")
+    real = Path(resolved).resolve()
+    if not (_FFMPEG_NAME.fullmatch(Path(value).name) and _FFMPEG_NAME.fullmatch(real.name)):
+        raise ValueError("The FFmpeg executable must be a program named ffmpeg.")
+    if not real.is_file() or not os.access(real, os.X_OK):
+        raise ValueError(f"{value!r} is not an executable file.")
+
+
+def validate_model_path(value: str, storage_dir: Path) -> None:
+    """A new model setting must be a model file inside the application, outside its data.
+
+    PyTorch model files can run code when loaded, so the model must not come from the
+    data directory (recordings and snapshots) or from anywhere outside the application.
+    """
+    path = Path(value)
+    if path.suffix.lower() not in MODEL_SUFFIXES:
+        raise ValueError("The model must be a .pt, .engine or .onnx file.")
+    resolved = (APP_ROOT / path).resolve()
+    if not resolved.is_relative_to(APP_ROOT) or resolved.is_relative_to(storage_dir.resolve()):
+        raise ValueError("The model must be inside the application folder, outside its data folder.")
+    if not resolved.is_file() and not (path.name == value and _OFFICIAL_MODEL_NAME.fullmatch(value)):
+        raise ValueError(f"Model file {value!r} was not found.")
 
 
 def _validate_email_notification_configuration(payload: dict) -> dict:
@@ -746,6 +858,15 @@ def save_configuration():
             "cameras": cameras_payload,
         })
     except (TypeError, ValueError) as error:
+        abort(400, description=str(error))
+    current = _settings()
+    try:
+        # Unchanged values are accepted as they are; only new ones must pass.
+        if updated.ffmpeg_path != current.ffmpeg_path:
+            validate_ffmpeg_path(updated.ffmpeg_path)
+        if updated.model_path != current.model_path:
+            validate_model_path(updated.model_path, current.storage_dir)
+    except ValueError as error:
         abort(400, description=str(error))
     if email_payload is not None:
         try:

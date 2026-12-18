@@ -269,22 +269,13 @@ require signing in to the web interface.
 
 The startup script uses `/opt/surveillance_camera/venv`, reads application
 settings from `/opt/surveillance_camera/.env`, and runs one Gunicorn worker.
-Install and enable the included service:
+Install and enable the included service, the restart helper unit and its
+narrowly scoped sudoers rule (used by the Configuration page's restart action),
+and the nightly report job. The templates in `deploy/` are filled in for the
+service account (`WATCHTOWER_SERVICE_USER` in `.env`, default `watchtower`):
 
 ```sh
-sudo install -m 0644 deploy/systemd/surveillance-camera.service /etc/systemd/system/surveillance-camera.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now surveillance-camera.service
-```
-
-To enable the Configuration page's restart action, install the narrowly scoped
-restart helper unit and sudoers rule for the service account:
-
-```sh
-sudo install -o root -g root -m 0644 deploy/systemd/surveillance-camera-restart.service /etc/systemd/system/surveillance-camera-restart.service
-sudo systemctl daemon-reload
-sudo install -o root -g root -m 0440 deploy/sudoers/surveillance-camera /etc/sudoers.d/surveillance-camera
-sudo visudo -cf /etc/sudoers.d/surveillance-camera
+sudo installation/install-services.sh --enable
 ```
 
 On hosts that use an NVIDIA GPU, stop unattended-upgrades from updating
@@ -300,17 +291,16 @@ The service unit stops Gunicorn workers in the service cgroup and limits
 graceful shutdown to five seconds; Gunicorn gives active streaming requests two
 seconds before closing them. This prevents live MJPEG viewers from holding a
 command-line `systemctl restart surveillance-camera.service` open indefinitely.
-After changing the unit, install it again and reload systemd:
+After changing a unit, install the files again (this also reloads systemd):
 
 ```sh
-sudo install -m 0644 deploy/systemd/surveillance-camera.service /etc/systemd/system/surveillance-camera.service
-sudo systemctl daemon-reload
+sudo installation/install-services.sh
 ```
 
 The helper delays the restart briefly and runs in its own systemd unit so the
 requesting web process can return before it is stopped. The sudoers rule only
-permits starting that fixed helper unit. Update its account if the main systemd
-unit runs as a different user. Without these files installed, saving
+permits starting that fixed helper unit, for the same account as the main unit.
+Without these files installed, saving
 configuration still works, but restarting must be done manually.
 
 Check service status and logs with:
@@ -320,8 +310,12 @@ sudo systemctl status surveillance-camera.service
 sudo journalctl -u surveillance-camera.service -f
 ```
 
-The unit runs as the `chius` account; update `User` and `Group` in the unit if
-the application files, `.env`, or data directory belong to a different account.
+The unit runs as a dedicated service account, never a person's login account. The
+unit, sudoers and cron templates in `deploy/` say `@SERVICE_USER@`; the scripts in
+`installation/` fill it in from `WATCHTOWER_SERVICE_USER` in `.env` (default
+`watchtower`). See "The service account" in `installation/README.md`, including
+`installation/migrate-service-user.sh` for installations that run as a login
+account.
 Application logs are also written to the configured storage directory.
 
 ## Video decoding
@@ -503,19 +497,13 @@ Existing events are indexed on startup; subsequent disk cleanup preserves their
 camera, timestamp, duration, and detection counts while removing media.
 
 A daily cron job also writes a current overall JSON report to
-`SURVEILLANCE_STORAGE/reports/surveillance-analytics.json`. Install the cron
-entry with:
-
-```sh
-sudo install -m 0644 deploy/cron/surveillance-analytics /etc/cron.d/surveillance-analytics
-```
+`SURVEILLANCE_STORAGE/reports/surveillance-analytics.json`. `installation/install-services.sh` installs the cron entry.
 
 The scheduled job snapshots the previous complete server-local day at 00:10
 server time. Reported hour and weekday distributions use server-local time.
 Event timestamps remain stored as UTC instants; dates, times, and analytics
-are converted using the server timezone. Configure the `chius` account
-and application paths in the cron file if the deployment uses different
-values. You can also generate a report manually with
+are converted using the server timezone. The installation scripts fill in the
+service account (`@SERVICE_USER@`) when they install the cron file. You can also generate a report manually with
 `venv/bin/python -m surveillance.report`.
 On first startup after this timezone change, existing daily snapshots are
 rebuilt from preserved event history using the server-local calendar.

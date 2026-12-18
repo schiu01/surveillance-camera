@@ -19,7 +19,8 @@ From the project directory on a machine that has the source:
 ./installation/package.sh
 ```
 
-This creates `installation/watchtower-surveillance-installation.tar.gz`. The
+This creates `installation/watchtower-surveillance-installation.tar.gz` (a build
+output: it is not kept in git). The
 archive contains the application source, deployment units, and installer, but
 excludes `.env`, recordings/database (`data/`), virtual environments, installed
 Node modules, linked WhatsApp session state, and YOLO `.pt` model files.
@@ -43,9 +44,41 @@ sudo ./installation/install.sh
 The installer prompts for a Linux service account, recording/database
 directory, whether to install the WhatsApp bridge, and the web login
 credentials. Choose a strong password of at least 12 characters. It generates
-a random Flask signing secret and writes these startup values to a mode-0600
-`.env` file. No camera, email, or WhatsApp credentials are included in the
-package.
+a random Flask signing secret and writes these startup values to `.env`. No
+camera, email, or WhatsApp credentials are included in the package.
+
+### The service account
+
+The application runs as a dedicated system account (default `watchtower`), never
+as a person's login account: anyone who breaks into the application gets that
+account's rights, so it must not have sudo, SSH keys or anyone's files. The
+installer creates it with no login shell and a home in `/var/lib`, and adds it to
+the `video` and `render` groups for the GPU and hardware video engines.
+
+| Path | Owner | Why |
+|---|---|---|
+| Application code, `venv/` | root | the application cannot change what it runs |
+| `.env` | root, group = service account, mode 0640 | readable, not writable |
+| data directory | service account, mode 0700 | recordings, snapshots, database, logs |
+
+The account is never written into the repository. The templates in `deploy/` say
+`@SERVICE_USER@`, and the scripts fill it in from (first match wins) a `--user`
+option or `WATCHTOWER_SERVICE_USER` variable, `WATCHTOWER_SERVICE_USER` in `.env`,
+the account the installed service runs as, or `watchtower`
+(`installation/service-user.sh`).
+
+An installation that runs as a login account can be moved onto a dedicated one:
+
+```sh
+sudo installation/migrate-service-user.sh            # account "watchtower"
+sudo installation/migrate-service-user.sh --user cams
+```
+
+It backs up the current units first, hands the data directory to the account,
+reinstalls the units, sudoers rule and cron job, restarts the application and
+checks that it reaches the cameras. The administrator who ran `sudo` keeps
+ownership of the code and `.env`, and may still restart the application without
+a password (`--admin none` to drop that).
 
 ## First use
 
@@ -78,7 +111,8 @@ sudo ./installation/repair-whatsapp-bridge.sh
 ```
 
 It installs Node.js 20 from the NodeSource `nodistro` repository, installs
-locked bridge dependencies as the service account, and restarts the unit.
+locked bridge dependencies (owned by root, like the rest of the code), and
+restarts the unit.
 
 The app and bridge listen only on loopback behind Nginx. The installer does not
 open firewall ports. Allow HTTP/HTTPS only from the networks that should access

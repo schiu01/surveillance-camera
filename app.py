@@ -3,7 +3,7 @@ from dataclasses import asdict
 
 from flask import Flask, abort
 
-from surveillance.config import Settings
+from surveillance.config import PUBLISHED_PASSWORDS, Settings, check_secret_key
 from surveillance.database import EventDatabase
 from surveillance.logging_config import configure_logging
 from surveillance.web import web
@@ -15,6 +15,9 @@ def create_app(start_cameras: bool = True) -> Flask:
         raise RuntimeError(
             "Set FLASK_SECRET_KEY, APP_USERNAME, and APP_PASSWORD before starting the application."
         )
+    check_secret_key(settings.secret_key)
+    if settings.app_password in PUBLISHED_PASSWORDS:
+        raise RuntimeError("APP_PASSWORD is the example value from .env.example; choose your own.")
     settings.storage_dir.mkdir(parents=True, exist_ok=True)
     settings.database_path.parent.mkdir(parents=True, exist_ok=True)
     configure_logging(settings.storage_dir)
