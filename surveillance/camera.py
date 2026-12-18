@@ -22,6 +22,7 @@ from surveillance.frame_source import (
 from surveillance.notifications import EmailNotificationService
 from surveillance.recorder import ClipFinalizer, EventRecorder, FrameSample
 from surveillance.segments import SegmentBuffer
+from surveillance.stationary import StationaryVehicles
 
 LOGGER = logging.getLogger(__name__)
 SCHEDULE_CHECK_SECONDS = 15
@@ -74,6 +75,8 @@ class CameraWorker:
         self.motion_active = True
         self._schedule_checked = 0.0
         self.motion = MotionDetector(settings.motion_threshold)
+        # Parked vehicles neither raise alerts nor start or extend recordings.
+        self.stationary = StationaryVehicles(camera.id)
         # Recordings are cut from a stream-copied buffer of the camera's own video.
         self.segments = SegmentBuffer(
             camera.id, camera.rtsp_url, settings.ffmpeg_path,
@@ -220,6 +223,8 @@ class CameraWorker:
             )
             last_inference = 0.0
             last_detections: list[Detection] = []
+            # last_detections without parked vehicles: what alerts and recordings act on.
+            last_active_detections: list[Detection] = []
             last_moving_detections: list[Detection] = []
             last_sample = 0.0
             last_health_log = time.monotonic()
@@ -260,7 +265,8 @@ class CameraWorker:
                                 self.recorder.finish(now)
                             buffer.clear()
                             self.motion = MotionDetector(self.settings.motion_threshold)
-                            last_detections, last_moving_detections = [], []
+                            self.stationary.reset()
+                            last_detections, last_active_detections, last_moving_detections = [], [], []
                         applied_transform = transform
                         self.recorder.rotation = settings.rotation
                     with self.frame_lock:
@@ -283,16 +289,17 @@ class CameraWorker:
                         motion = self.motion.has_motion(analysis_frame)
                     else:
                         motion = False
-                        last_detections, last_moving_detections = [], []
+                        last_detections, last_active_detections, last_moving_detections = [], [], []
                     if self.motion_active and (motion or self.recorder.active) and now - last_inference >= self.settings.inference_interval:
                         last_detections = scale_detections(
                             self.detector.detect(analysis_frame), scale_x, scale_y,
                         )
                         last_inference = now
+                        last_active_detections = self.stationary.filter(last_detections, now)
                         last_moving_detections = self.notifications.observe_detections(
                             self.camera.id,
                             self.camera.name,
-                            last_detections,
+                            last_active_detections,
                             frame.shape[1],
                             frame.shape[0],
                             frame,
@@ -301,9 +308,13 @@ class CameraWorker:
                                 time.gmtime(captured_wall_time),
                             ),
                         )
-                    detections = last_detections if self.recorder.active and now - last_inference < self.settings.inference_interval * 1.5 else (
-                        last_detections if motion and now - last_inference < self.settings.inference_interval * 1.5 else []
+                    detections_are_current = (
+                        (self.recorder.active or motion)
+                        and now - last_inference < self.settings.inference_interval * 1.5
                     )
+                    # The live view still boxes parked vehicles; recordings ignore them.
+                    detections = last_detections if detections_are_current else []
+                    active_detections = last_active_detections if detections_are_current else []
                     moving_detections = (
                         last_moving_detections
                         if now - last_inference
@@ -315,7 +326,7 @@ class CameraWorker:
                         if self.record_animal or detection.category != "animal"
                     ]
                     present_recording_detections = [
-                        detection for detection in detections
+                        detection for detection in active_detections
                         if self.record_animal or detection.category != "animal"
                     ]
                     annotated = annotate(frame, detections) if detections else frame
