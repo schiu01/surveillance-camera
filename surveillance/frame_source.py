@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from functools import lru_cache
 from pathlib import Path
@@ -42,6 +43,19 @@ RTSP_IO_TIMEOUT_MICROSECONDS = 10_000_000
 # The GStreamer helper runs under the system Python, which has the python3-gi bindings.
 GST_DECODE_PYTHON = os.getenv("GST_DECODE_PYTHON", "/usr/bin/python3")
 GST_DECODE_SCRIPT = Path(__file__).with_name("gst_decode.py")
+JPEG_QUALITY = 75
+
+
+def live_frame_max_width() -> int:
+    """Widest full frame the hardware decoder hands over (0: the camera's own resolution).
+
+    The full frame feeds the live view, snapshots and thumbnails; recordings are a copy of
+    the camera's stream and keep its resolution whatever this is.
+    """
+    try:
+        return max(0, int(os.getenv("LIVE_FRAME_MAX_WIDTH", "1920")))
+    except ValueError:
+        return 1920
 _PIPE_SIZE = 1 << 20
 _F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)
 # Lines FFmpeg prints for every damaged/undecodable packet until the first keyframe; they are
@@ -267,6 +281,13 @@ class _PipeFrameSource:
     def last_error(self) -> str:
         return self._explain(self.stopped_message)
 
+    def set_jpeg(self, enabled: bool) -> None:
+        """Ask for ready-made JPEGs of the full frame (only hardware decoding makes them)."""
+
+    def latest_jpeg(self, max_age: float) -> bytes | None:
+        """The newest ready-made JPEG if it is at most ``max_age`` seconds old, else None."""
+        return None
+
     def close(self) -> None:
         """Stop the decoder; safe to call from another thread to unblock a pending read."""
         with self._lock:
@@ -343,30 +364,110 @@ class FFmpegFrameSource(_PipeFrameSource):
 
 
 class GstFrameSource(_PipeFrameSource):
-    """Decode on the Jetson's NVDEC through the GStreamer helper in :mod:`surveillance.gst_decode`."""
+    """Decode on the Jetson's NVDEC through the GStreamer helper in :mod:`surveillance.gst_decode`.
+
+    The VIC engine scales the full frame to :func:`live_frame_max_width`, and on request
+    (:meth:`set_jpeg`) the NVJPG engine encodes it as JPEG for the live view.
+    """
 
     stopped_message = "The hardware decoder stopped returning frames."
+
+    def __init__(self, url: str, fps: float, full_width: int | None = None):
+        super().__init__(url, fps)
+        self.full_width = live_frame_max_width() if full_width is None else full_width
+        self._stdin: BinaryIO | None = None
+        self._jpeg_on = False
+        self._jpeg: tuple[float, bytes] | None = None
 
     @property
     def decoder(self) -> str:
         return "nvdec"
 
     def _start(self, analysis_fd: int) -> subprocess.Popen:
-        process = subprocess.Popen(
-            [
-                GST_DECODE_PYTHON, "-I", str(GST_DECODE_SCRIPT), "--fps", f"{self.fps:g}",
-                "--analysis-width", str(ANALYSIS_MAX_WIDTH), "--analysis-fd", str(analysis_fd),
-            ],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            pass_fds=(analysis_fd,), bufsize=_PIPE_SIZE,
-        )
+        jpeg_read, jpeg_write = os.pipe()
+        try:
+            _grow_pipe(jpeg_write)
+            process = subprocess.Popen(
+                [
+                    GST_DECODE_PYTHON, "-I", str(GST_DECODE_SCRIPT), "--fps", f"{self.fps:g}",
+                    "--analysis-width", str(ANALYSIS_MAX_WIDTH), "--analysis-fd", str(analysis_fd),
+                    "--full-width", str(self.full_width), "--jpeg-fd", str(jpeg_write),
+                    "--jpeg-quality", str(JPEG_QUALITY),
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                pass_fds=(analysis_fd, jpeg_write), bufsize=_PIPE_SIZE,
+            )
+        except BaseException:
+            os.close(jpeg_read)
+            raise
+        finally:
+            os.close(jpeg_write)
+        threading.Thread(
+            target=self._read_jpegs, args=(os.fdopen(jpeg_read, "rb", buffering=_PIPE_SIZE),),
+            daemon=True, name="decoder-jpeg",
+        ).start()
         # The URL goes through stdin so the password is not in the helper's arguments.
+        # stdin stays open afterwards for "jpeg on" / "jpeg off". (open() holds the lock
+        # while this runs, so no _send() here.)
         try:
             process.stdin.write(self.url.encode("utf-8") + b"\n")
-            process.stdin.close()
+            process.stdin.flush()
         except OSError:
             pass  # The helper already exited; open() reports why from its stderr.
+        self._stdin = process.stdin
         return process
+
+    def _send(self, line: str) -> None:
+        with self._lock:
+            stdin = self._stdin
+            if stdin is None:
+                return
+            try:
+                stdin.write(line.encode("utf-8"))
+                stdin.flush()
+            except (OSError, ValueError):
+                pass  # The helper exited; read() and last_error() report why.
+
+    def set_jpeg(self, enabled: bool) -> None:
+        if enabled != self._jpeg_on:
+            self._jpeg_on = enabled
+            if not enabled:
+                self._jpeg = None  # never hand out a stale picture when turned on again
+            self._send("jpeg on\n" if enabled else "jpeg off\n")
+
+    def latest_jpeg(self, max_age: float) -> bytes | None:
+        latest = self._jpeg
+        if not self._jpeg_on or latest is None or time.monotonic() - latest[0] > max_age:
+            return None
+        return latest[1]
+
+    def _read_jpegs(self, stream: BinaryIO) -> None:
+        try:
+            while True:
+                header = stream.readline()
+                if not header.startswith(b"JPEG "):
+                    return
+                length = int(header[5:])
+                data = stream.read(length)
+                if len(data) != length:
+                    return
+                self._jpeg = (time.monotonic(), data)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+    def _cleanup(self) -> None:
+        with self._lock:
+            stdin, self._stdin = self._stdin, None
+        if stdin is not None:
+            try:
+                stdin.close()
+            except (OSError, ValueError):
+                pass
 
 
 def _grow_pipe(fd: int) -> None:

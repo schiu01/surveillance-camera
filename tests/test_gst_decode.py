@@ -17,6 +17,14 @@ class HelperFunctionTests(unittest.TestCase):
         width, height = gst_decode.analysis_size(1001, 777, 640)
         self.assertEqual((width % 2, height % 2), (0, 0))
 
+    def test_scaled_size_limits_width_and_keeps_native_when_smaller_or_zero(self):
+        self.assertEqual(gst_decode.scaled_size(4512, 2512, 1920), (1920, 1068))
+        self.assertEqual(gst_decode.scaled_size(1280, 720, 1920), (1280, 720))
+        self.assertEqual(gst_decode.scaled_size(3840, 2160, 0), (3840, 2160))
+
+    def test_jpeg_header(self):
+        self.assertEqual(gst_decode.jpeg_header(1234), b"JPEG 1234\n")
+
     def test_y4m_header_matches_what_the_reader_expects(self):
         header = gst_decode.y4m_header(1280, 712, 8)
         self.assertEqual(header, b"YUV4MPEG2 W1280 H712 F8000:1000 Ip A1:1 C420jpeg\n")
@@ -55,16 +63,67 @@ class HelperFunctionTests(unittest.TestCase):
 class GstFrameSourceTests(unittest.TestCase):
     URL = "rtsp://admin:s3cret@192.0.2.10:554/h264Preview_01_main"
 
-    def test_url_goes_through_stdin_not_the_arguments(self):
+    def start(self, source):
         process = mock.MagicMock()
-        with mock.patch.object(frame_source.subprocess, "Popen", return_value=process) as popen:
-            GstFrameSource(self.URL, 8)._start(7)
+        with mock.patch.object(frame_source.subprocess, "Popen", return_value=process) as popen, \
+                mock.patch.object(frame_source.threading, "Thread"):
+            source._start(7)
+        return process, popen
+
+    def test_url_goes_through_stdin_not_the_arguments(self):
+        process, popen = self.start(GstFrameSource(self.URL, 8, full_width=1920))
         command = popen.call_args.args[0]
         self.assertNotIn("s3cret", " ".join(command))
         self.assertIn("--analysis-fd", command)
-        self.assertEqual(popen.call_args.kwargs["pass_fds"], (7,))
+        self.assertEqual(command[command.index("--full-width") + 1], "1920")
+        jpeg_fd = int(command[command.index("--jpeg-fd") + 1])
+        self.assertEqual(popen.call_args.kwargs["pass_fds"], (7, jpeg_fd))
         process.stdin.write.assert_called_once_with(self.URL.encode() + b"\n")
+        # stdin stays open for "jpeg on" / "jpeg off".
+        process.stdin.close.assert_not_called()
+
+    def test_jpeg_requests_are_sent_only_when_they_change(self):
+        source = GstFrameSource(self.URL, 8)
+        process, _ = self.start(source)
+        process.stdin.write.reset_mock()
+        for enabled in (True, True, False, False, True):
+            source.set_jpeg(enabled)
+        self.assertEqual(
+            [c.args[0] for c in process.stdin.write.call_args_list],
+            [b"jpeg on\n", b"jpeg off\n", b"jpeg on\n"],
+        )
+        source._cleanup()
         process.stdin.close.assert_called_once()
+        source.set_jpeg(False)  # after cleanup: nothing is written, nothing raises
+
+    def test_latest_jpeg_is_read_from_the_helper_and_must_be_fresh(self):
+        source = GstFrameSource(self.URL, 8)
+        source._jpeg_on = True
+        source._read_jpegs(io.BytesIO(b"JPEG 3\nabcJPEG 2\nxy"))
+        self.assertEqual(source.latest_jpeg(max_age=1.0), b"xy")
+        source._jpeg = (frame_source.time.monotonic() - 5, b"xy")
+        self.assertIsNone(source.latest_jpeg(max_age=1.0))
+
+    def test_no_jpeg_while_turned_off_and_none_stale_after_turning_on(self):
+        source = GstFrameSource(self.URL, 8)
+        source._jpeg = (frame_source.time.monotonic(), b"old")
+        self.assertIsNone(source.latest_jpeg(max_age=1.0))  # off
+        source._jpeg_on = True
+        source.set_jpeg(False)
+        source.set_jpeg(True)
+        self.assertIsNone(source.latest_jpeg(max_age=1.0))
+
+    def test_truncated_jpeg_is_not_kept(self):
+        source = GstFrameSource(self.URL, 8)
+        source._jpeg_on = True
+        source._read_jpegs(io.BytesIO(b"JPEG 10\nabc"))
+        self.assertIsNone(source.latest_jpeg(max_age=1.0))
+
+    def test_full_width_comes_from_the_environment(self):
+        with mock.patch.dict(frame_source.os.environ, {"LIVE_FRAME_MAX_WIDTH": "2560"}):
+            self.assertEqual(GstFrameSource(self.URL, 8).full_width, 2560)
+        with mock.patch.dict(frame_source.os.environ, {"LIVE_FRAME_MAX_WIDTH": "nonsense"}):
+            self.assertEqual(GstFrameSource(self.URL, 8).full_width, 1920)
 
     def test_decoder_name(self):
         self.assertEqual(GstFrameSource(self.URL, 8).decoder, "nvdec")

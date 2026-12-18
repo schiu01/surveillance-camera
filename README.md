@@ -346,15 +346,30 @@ the camera's stream.
   CPU for 10 minutes and then tries the hardware again.
 - `cpu`: always decode on the CPU with FFmpeg.
 
+On a Jetson, more of the work runs on the board's fixed-function engines:
+
+- The VIC engine scales the full frame to at most `LIVE_FRAME_MAX_WIDTH` pixels wide
+  (default 1920; 0 keeps the camera's resolution), so the CPU never copies 4K frames.
+  Hot zones are stored as fractions of the frame, so they are unaffected.
+- The NVJPG engine encodes the live picture straight from the decoder's memory
+  while someone watches, for frames with no detection boxes to draw and cameras
+  with no rotation or straightening. Other live frames are encoded by the
+  application (on the GPU when CUDA is available).
+
 The application also avoids per-frame work nobody needs. Frames stay in YUV until
 something asks for them: the small frame only while motion detection is on, the
 full frame only for the live view, a due snapshot, or an alert or clip thumbnail.
 The live picture (a JPEG of every frame, with detection boxes) is made only while a
 browser has asked for it in the last 5 seconds.
 
-On a Jetson Orin Nano with a 4512x2512 H.265 and a 4K H.264 camera, these changes
-took the whole board from about 12.2 W to about 6.8 W, and average CPU load from 56%
-to 22%, while nobody was watching the live view.
+On a Jetson Orin Nano with a 4512x2512 H.265 and a 4K H.264 camera, whole-board power
+went as follows (average CPU load in brackets):
+
+| | Nobody watching | Both live views open |
+|---|---|---|
+| FFmpeg CPU decoding, 4K frames | 12.2 W (56%) | not measured |
+| NVDEC, 4K frames | 6.9 W (23%) | 12.4 W (46%) |
+| NVDEC, 1920 px frames, NVJPG live view | 6.4 W (16%) | 7.1 W (26%) |
 
 On a desktop GTX 1070 with two 4K/11 MP H.265 cameras, by contrast, GPU decoding
 saved about 0.55 CPU core but raised GPU power from about 11 W to about 37 W, so

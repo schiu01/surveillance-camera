@@ -6,10 +6,15 @@ Jetson does not ship), so it decodes 4K video on the CPU at well over a core per
 This helper does the same job as the FFmpeg command in :mod:`surveillance.frame_source`,
 through ``nvv4l2decoder``, using a few percent of one core:
 
-* stdout: full-resolution frames as YUV4MPEG (4:2:0);
-* ``--analysis-fd``: frames scaled to at most ``--analysis-width`` wide, also YUV4MPEG.
+* stdout: full frames as YUV4MPEG (4:2:0), scaled to at most ``--full-width`` wide
+  (0 keeps the camera's resolution);
+* ``--analysis-fd``: frames scaled to at most ``--analysis-width`` wide, also YUV4MPEG;
+* ``--jpeg-fd`` (optional): the full frame as JPEG, made by the NVJPG hardware encoder,
+  each one preceded by a ``JPEG <length>\n`` line. Off until ``jpeg on`` arrives on
+  stdin, and off again after ``jpeg off``, so it costs nothing while nobody watches.
 
-Both outputs carry the same frames in the same order, at most ``--fps`` per second.
+The two YUV outputs carry the same frames in the same order, at most ``--fps`` per
+second. Scaling is done by the VIC hardware, so the CPU only copies the result out.
 
 It runs under the system Python, which has the GStreamer bindings (``python3-gi``); the
 application's virtualenv does not. It imports nothing from the application. The camera
@@ -27,7 +32,7 @@ import threading
 
 REQUIRED_ELEMENTS = (
     "rtspsrc", "rtph264depay", "rtph265depay", "h264parse", "h265parse", "nvv4l2decoder",
-    "nvvidconv", "videorate", "tee", "queue", "capsfilter", "appsink",
+    "nvvidconv", "videorate", "tee", "queue", "capsfilter", "appsink", "valve", "nvjpegenc",
 )
 _DEPAYLOADERS = {"H264": ("rtph264depay", "h264parse"), "H265": ("rtph265depay", "h265parse")}
 RTSP_TIMEOUT_MICROSECONDS = 10_000_000
@@ -71,6 +76,17 @@ def analysis_size(width: int, height: int, max_width: int) -> tuple[int, int]:
     return target_width, target_height
 
 
+def scaled_size(width: int, height: int, max_width: int) -> tuple[int, int]:
+    """``(width, height)`` limited to ``max_width`` wide (0: unchanged), same aspect, even."""
+    if max_width <= 0 or max_width >= width:
+        return width // 2 * 2, height // 2 * 2
+    return analysis_size(width, height, max_width)
+
+
+def jpeg_header(length: int) -> bytes:
+    return f"JPEG {length}\n".encode("ascii")
+
+
 def y4m_header(width: int, height: int, fps: float) -> bytes:
     rate = f"{round(fps * 1000)}:1000"
     return f"YUV4MPEG2 W{width} H{height} F{rate} Ip A1:1 C420jpeg\n".encode("ascii")
@@ -110,12 +126,17 @@ def _write_all(fd: int, chunks) -> None:
 
 
 class Decoder:
-    def __init__(self, url: str, fps: float, analysis_width: int, video_fd: int, analysis_fd: int):
+    def __init__(
+        self, url: str, fps: float, analysis_width: int, video_fd: int, analysis_fd: int,
+        full_width: int = 0, jpeg_fd: int | None = None, jpeg_quality: int = 75,
+    ):
         self.GLib, self.Gst, self.GstVideo = _load_gstreamer()
         Gst = self.Gst
         self.url = url
         self.fps = fps
         self.analysis_width = analysis_width
+        self.full_width = full_width
+        self.jpeg_fd = jpeg_fd
         self.exit_code = 0
         self.loop = self.GLib.MainLoop()
         self._stopping = threading.Event()
@@ -144,6 +165,27 @@ class Decoder:
         self._link(self.decoder, rate, rate_caps, tee)
         for queue, convert, caps, sink in branches:
             self._link(queue, convert, caps, sink)
+            tee.link(queue)
+
+        # Live-view JPEGs from the NVJPG engine, straight from decoder memory. The leaky
+        # queue means a slow reader never holds up the other outputs; the valve keeps the
+        # branch idle (nothing scaled or encoded) until the application asks for JPEGs.
+        self.valve = None
+        self.jpeg_caps = None
+        if jpeg_fd is not None:
+            queue = self._make("queue", leaky=2, **{"max-size-buffers": 1, "max-size-time": 0, "max-size-bytes": 0})
+            # Pass caps and other sticky events while closed, so the branch is already
+            # negotiated when it opens (dropping them too stalls the whole pipeline).
+            self.valve = self._make("valve", drop=True, **{"drop-mode": 1})
+            convert = self._make("nvvidconv", **{"interpolation-method": INTERPOLATION})
+            self.jpeg_caps = self._make("capsfilter")
+            encoder = self._make("nvjpegenc", quality=jpeg_quality)
+            # async=False: this sink gets nothing while the valve is closed, and the pipeline
+            # would otherwise wait for it before starting the clock the other outputs pace by.
+            sink = self._make("appsink", **{"emit-signals": True, "sync": False, "async": False,
+                                            "max-buffers": 1, "drop": True})
+            sink.connect("new-sample", self._on_jpeg)
+            self._link(queue, self.valve, convert, self.jpeg_caps, encoder, sink)
             tee.link(queue)
 
         self.source.connect("select-stream", self._select_stream)
@@ -197,9 +239,14 @@ class Decoder:
             structure = event.parse_caps().get_structure(0)
             width, height = structure.get_value("width"), structure.get_value("height")
             analysis_width, analysis_height = analysis_size(width, height, self.analysis_width)
+            full_width, full_height = scaled_size(width, height, self.full_width)
             self.full_caps.set_property("caps", self.Gst.Caps.from_string(
-                f"video/x-raw,format=I420,width={width},height={height}"
+                f"video/x-raw,format=I420,width={full_width},height={full_height}"
             ))
+            if self.jpeg_caps is not None:
+                self.jpeg_caps.set_property("caps", self.Gst.Caps.from_string(
+                    f"video/x-raw(memory:NVMM),format=I420,width={full_width},height={full_height}"
+                ))
             self.analysis_caps.set_property("caps", self.Gst.Caps.from_string(
                 f"video/x-raw,format=I420,width={analysis_width},height={analysis_height}"
             ))
@@ -231,6 +278,34 @@ class Decoder:
         finally:
             buffer.unmap(mapped)
         return self.Gst.FlowReturn.OK
+
+    def _on_jpeg(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is None or self._stopping.is_set():
+            return self.Gst.FlowReturn.EOS
+        buffer = sample.get_buffer()
+        ok, mapped = buffer.map(self.Gst.MapFlags.READ)
+        if not ok:
+            return self.Gst.FlowReturn.OK  # skip this picture; the next one may map
+        try:
+            _write_all(self.jpeg_fd, [jpeg_header(len(mapped.data)), mapped.data])
+        except OSError:
+            self.stop(0)
+            return self.Gst.FlowReturn.EOS
+        finally:
+            buffer.unmap(mapped)
+        return self.Gst.FlowReturn.OK
+
+    def set_jpeg(self, enabled: bool) -> None:
+        if self.valve is not None:
+            self.valve.set_property("drop", not enabled)
+
+    def read_commands(self, stream) -> None:
+        """Apply ``jpeg on`` / ``jpeg off`` lines from the application until it closes stdin."""
+        for line in stream:
+            command = line.strip().lower()
+            if command in ("jpeg on", "jpeg off"):
+                self.set_jpeg(command == "jpeg on")
 
     def _on_message(self, bus, message) -> None:
         if message.type == self.Gst.MessageType.ERROR:
@@ -266,6 +341,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fps", type=float, default=8.0)
     parser.add_argument("--analysis-width", type=int, default=1280)
     parser.add_argument("--analysis-fd", type=int)
+    parser.add_argument("--full-width", type=int, default=0)
+    parser.add_argument("--jpeg-fd", type=int)
+    parser.add_argument("--jpeg-quality", type=int, default=75)
     args = parser.parse_args(argv)
     if args.check:
         return check()
@@ -278,7 +356,11 @@ def main(argv: list[str] | None = None) -> int:
     if not url:
         print("No camera URL on stdin.", file=sys.stderr)
         return 1
-    decoder = Decoder(url, args.fps, args.analysis_width, video_fd, args.analysis_fd)
+    decoder = Decoder(
+        url, args.fps, args.analysis_width, video_fd, args.analysis_fd,
+        args.full_width, args.jpeg_fd, args.jpeg_quality,
+    )
+    threading.Thread(target=decoder.read_commands, args=(sys.stdin,), daemon=True).start()
     code = decoder.run()
     # Tearing a live pipeline down can block on the network; the process is exiting anyway.
     sys.stderr.flush()

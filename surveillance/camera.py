@@ -33,6 +33,8 @@ HARDWARE_RETRY_SECONDS = 600
 # The live picture (JPEG with detection boxes) is only made while someone asked for it
 # within this many seconds: encoding 4K frames costs far more than anything else per frame.
 LIVE_VIEW_IDLE_SECONDS = 5.0
+# A ready-made live JPEG older than this is not the current frame; encode one instead.
+HARDWARE_JPEG_MAX_AGE = 0.5
 # How long a request for the live picture waits for the first one after an idle spell.
 FRESH_FRAME_WAIT_SECONDS = 2.0
 
@@ -347,6 +349,8 @@ class CameraWorker:
                     full = _CorrectedFrame(pair, self.transformer, settings)
                     full_width, full_height = full.size
                     viewing = self.viewing(now)
+                    hardware_jpeg = viewing and not settings.transforms_image
+                    source.set_jpeg(hardware_jpeg)
                     with self.frame_ready:
                         self.latest_raw_frame = pair.full() if viewing else None
                         if not viewing:
@@ -411,9 +415,15 @@ class CameraWorker:
                     ]
                     jpeg_bytes = None
                     if viewing:
-                        jpeg_bytes = self._encode_jpeg(
-                            annotate(full.get(), detections) if detections else full.get()
-                        )
+                        # A frame with no boxes to draw comes ready-encoded from the hardware
+                        # JPEG engine, when the decoder offers one and the picture needs no
+                        # rotation or straightening; otherwise it is encoded here.
+                        if hardware_jpeg and not detections:
+                            jpeg_bytes = source.latest_jpeg(HARDWARE_JPEG_MAX_AGE)
+                        if jpeg_bytes is None:
+                            jpeg_bytes = self._encode_jpeg(
+                                annotate(full.get(), detections) if detections else full.get()
+                            )
                         if jpeg_bytes is not None:
                             with self.frame_ready:
                                 self.latest_jpeg = jpeg_bytes

@@ -35,8 +35,16 @@ class FakeSource:
     decoder = "nvdec"
     resolution = (64, 48)
 
-    def __init__(self, worker, pairs):
+    def __init__(self, worker, pairs, hardware_jpeg=None):
         self.worker, self.pairs = worker, list(pairs)
+        self.hardware_jpeg = hardware_jpeg
+        self.jpeg_requests = []
+
+    def set_jpeg(self, enabled):
+        self.jpeg_requests.append(enabled)
+
+    def latest_jpeg(self, max_age):
+        return self.hardware_jpeg if self.jpeg_requests and self.jpeg_requests[-1] else None
 
     def read(self):
         if self.pairs:
@@ -92,10 +100,10 @@ class CaptureWorkTests(unittest.TestCase):
         worker._encode_jpeg = mock.Mock(return_value=b"jpeg")
         return worker
 
-    def run_frames(self, worker, count=4):
+    def run_frames(self, worker, count=4, hardware_jpeg=None):
         pairs = [SpyPair() for _ in range(count)]
-        source = FakeSource(worker, pairs[1:])
-        opened = iter([(source, pairs[0])])
+        self.source = FakeSource(worker, pairs[1:], hardware_jpeg)
+        opened = iter([(self.source, pairs[0])])
         worker._open_source = lambda: next(opened, None) or worker.stop_event.set()
         worker._run()
         return pairs
@@ -121,6 +129,36 @@ class CaptureWorkTests(unittest.TestCase):
         self.assertEqual(worker._encode_jpeg.call_count, 3)
         self.assertEqual(worker.latest_jpeg, b"jpeg")
         self.assertIsNotNone(worker.latest_raw_frame)
+
+    def test_live_picture_comes_from_the_hardware_jpeg_encoder_when_it_can(self):
+        worker = self.worker()
+        worker._viewer_seen = float("inf")
+        self.run_frames(worker, count=3, hardware_jpeg=b"hardware")
+        self.assertEqual(self.source.jpeg_requests, [True, True, True])
+        worker._encode_jpeg.assert_not_called()
+        self.assertEqual(worker.latest_jpeg, b"hardware")
+
+    def test_live_picture_with_boxes_is_encoded_here(self):
+        worker = self.worker(motion_active=True)
+        worker._viewer_seen = float("inf")
+        worker.motion.has_motion.return_value = True
+        worker.detector.detect.return_value = [CAR]
+        self.run_frames(worker, count=3, hardware_jpeg=b"hardware")
+        self.assertEqual(worker.latest_jpeg, b"jpeg")
+
+    def test_rotated_picture_does_not_use_the_hardware_jpeg(self):
+        worker = self.worker()
+        worker._viewer_seen = float("inf")
+        worker.capture_settings = CameraCaptureSettings(rotation=180)
+        self.run_frames(worker, count=2, hardware_jpeg=b"hardware")
+        self.assertEqual(self.source.jpeg_requests, [False, False])
+        self.assertEqual(worker.latest_jpeg, b"jpeg")
+
+    def test_hardware_jpeg_is_off_while_nobody_watches(self):
+        worker = self.worker()
+        self.run_frames(worker, count=2, hardware_jpeg=b"hardware")
+        self.assertEqual(self.source.jpeg_requests, [False, False])
+        self.assertIsNone(worker.latest_jpeg)
 
     def test_due_snapshot_converts_the_full_frame(self):
         worker = self.worker()
